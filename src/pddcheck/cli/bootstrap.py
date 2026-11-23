@@ -52,6 +52,10 @@ class PipelineConfig:
     launch_activity: str = "com.xunmeng.pinduoduo.ui.activity.MainFrameActivity"
     entry_retry: int = 2
     prove_max: int = 3
+    # 轮播位寻找预算（旧 FIND_RETRY_bag=12 × FIND_INTERVAL_bag=3；profile
+    # targets.bag.find_retry/find_interval 同值）
+    bag_find_retry: int = 12
+    bag_find_interval_s: float = 3.0
     step_wait_s: float = 4.0
     # 频道页「抽福袋」的裁片标定（ADR-003 候选值，真机实测 (435,524)）：
     # (box, mode)；None=不启用（open_bag 就只用整页 OCR，频道页会 rc5）
@@ -62,6 +66,9 @@ class PipelineConfig:
     light_pill: tuple[tuple[float, float, float, float], str] | None = None
     # 点亮后浏览任务段（滑动 10s 才真点亮）；CLI 真机路径开、47 案基线关
     browse_after_light: bool = False
+    # 关闭核验观察窗（11-20 复盘：`:titan` 的 wakeup alarm 可能晚到 ~7s 才拉活主进程）。
+    # 每段窗口结束都验一次 pidof，活着就再杀；空 = 只验一次（基线/单测零等待）。
+    close_waits_s: tuple[float, ...] = (3.0, 6.0)
     # 终态效果执行（迁移审计 G4/G8）：final_scroll（I06）+ close_policy 下发 +
     # last_activity 采集；CLI 真机路径开、47 案基线关
     execute_terminal_effects: bool = False
@@ -139,6 +146,15 @@ class _ScreenFromPipeline:
         done_cand = results.get("done")
         if facts.done_text is None and done_cand is not None and done_cand.winning is not None:
             facts = facts_from_text(text + " 今日已点亮")
+        # 结构化证据（replay 输入）：manifest 一次 + 每通道 tsv（2026-11-19）
+        if self._evidence is not None:
+            try:
+                self._evidence.manifest({"date": self._cfg.business_date,
+                                         "profile_id": "pdd-v1"})
+                for src, txt in obs.ocr_texts.items():
+                    self._evidence.tsv(f"obs-{self.observe_calls:02d}-{src.value}", txt)
+            except Exception as exc:              # noqa: BLE001 — 证据不挡流程
+                self._evidence.errors.append(str(exc))
         return facts, results
 
     def light_facts(self) -> dict:
@@ -153,6 +169,13 @@ class _ScreenFromPipeline:
                              (facts.done_text, facts.exchange_text, facts.pend_text)) or ""
         all_text = getattr(self, "_last_raw_text", "")
         browse_page = ("滑动浏览" in all_text and "即可点亮" in all_text)
+        if self._evidence is not None:
+            self._evidence.event("step", "check_before",
+                                 before_count=facts.progress_count,
+                                 tap_point=list(tap_point) if tap_point else None,
+                                 done=facts.done_text is not None,
+                                 exchange=facts.exchange_text is not None,
+                                 pend=facts.pend_text is not None)
         return {"done_text": facts.done_text, "exchange_text": facts.exchange_text,
                 "pend_text": facts.pend_text, "pend_days": facts.pend_days,
                 "before_count": facts.progress_count, "tap_point": tap_point,
@@ -168,6 +191,13 @@ class _ScreenFromPipeline:
         take_point = None
         if facts_after.prize_text is not None:
             take_point = self._take_point(results)
+        if self._evidence is not None:
+            self._evidence.event("verify", "verify_observation",
+                                 stage=getattr(stage, "value", str(stage)),
+                                 after_count=after,
+                                 done_text=facts_after.done_text is not None,
+                                 prize_text=facts_after.prize_text is not None,
+                                 pend_text=facts_after.pend_text is not None)
         return (VerifyObservation(stage,
                                   after_count=after,
                                   done_text=facts_after.done_text is not None,
@@ -226,12 +256,20 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
 
     # 流程段（可选）：就绪 → 入口 → 福袋；失败以 StageFailure 带 rc 收手，
     # 由 run_once 映射成 4/5/7（不写标记、只 HOME 收尾）。
-    if cfg.run_stages:
+    # 日标记先判（旧 pdd.sh L1535-1538，2026-11-18 迁移补齐）：
+    # 当天已完成时 **stages 一个动作都不做**。原来 stages 跑在 run_once 的标记判定
+    # 之前，于是「今天已签到」照样把手机拖进入口/福袋（19:16 的 smoke test 实测：
+    # 标记在，仍然连点入口）。这里只跳过 stages，run_once 的标记分支仍会按
+    # 11-18 铁律把 PDD 关掉并返回 skipped=daily_marker。
+    marker_today = store.marker_exists(cfg.business_date)
+    if cfg.run_stages and (cfg.force or not marker_today):
         from pddcheck.workflow.stages import (
             StageFailure, StagePolicy, StageRunner,
         )
         policy = StagePolicy(pkg="com.xunmeng.pinduoduo", home_activity=cfg.home_activity,
                              entry_retry=cfg.entry_retry, prove_max=cfg.prove_max,
+                             seek_retry=cfg.bag_find_retry,
+                             seek_interval_s=cfg.bag_find_interval_s,
                              step_wait_s=cfg.step_wait_s)
 
         def act(kind, point):
@@ -260,7 +298,14 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
                 target_key=("stage" if business else None),
                 expected_package=("com.xunmeng.pinduoduo" if business else None),
                 required_window_kind=(WindowKind.APP if business else None))
-            return device.execute(intent, point)
+            receipt = device.execute(intent, point)
+            # 动作级日志（2026-11-18 迁移补齐）：旧 pdd.sh 每一枪都打
+            # 「[STEP] subsidy 用 ocr 点 83 645」，新版原来只打入口锚点，
+            # 点没点、点了哪儿全查不到（当天 rc4 复盘就卡在这儿）。
+            _ev_log(evidence, f"[ACT] {kind}"
+                    + (f" ({point[0]},{point[1]})" if point else "")
+                    + f" -> {receipt.status.value}")
+            return receipt
 
         def read_page():
             from pddcheck.workflow.stages import PageView
@@ -295,7 +340,8 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
             # 词框中心没有意义（2026-11-17 入口假命中 (200,20) 教训）。
             return PageView(fs.focused_package, fs.focused_activity, text, frame=obs)
 
-        runner = StageRunner(read_page, act, policy)
+        runner = StageRunner(read_page, act, policy,
+                             focus_kind=lambda: getattr(device.focus(), "window_kind", None))
 
         def entry_anchor_candidates():
             """首页「百亿补贴」入口的**锚点推算**候选点（11-13 加固）。
@@ -440,6 +486,7 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
                    browse_after_light=cfg.browse_after_light,
                    execute_terminal_effects=cfg.execute_terminal_effects,
                    verify_ladder=cfg.verify_ladder,
+                   close_waits_s=cfg.close_waits_s,
                    evidence_log=(evidence.log if evidence is not None else None))
     outcome = run_once(deps)
     _ev_log(evidence, f"run done: exit={int(outcome.exit_code)} lit={outcome.lit} "

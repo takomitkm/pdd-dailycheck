@@ -244,6 +244,26 @@ def test_adb_screenshot_bytes_strict(tmp_path):
         AdbDevice("ABC", runner=bad, now_ns=lambda: 100).screenshot_bytes()
 
 
+def test_adb_screenshot_bytes_refreshes_stale_geometry():
+    """tap 几何自愈（2026-11-23 真机事故回归）。
+
+    connect 探测那刻被横屏 app 占前台 → tap_width/height 冻成 1280×720；
+    StageRunner 路径不调 capture()，几何一直错。修复：每帧 screenshot_bytes
+    都用当帧 PNG 实际尺寸校准——横屏 1280×720 探测后，读到竖屏 720×1280
+    首帧即自愈；比例换算（锚点偏移/坐标兜底）不再按陈旧空间算。
+    """
+    scripted = Scripted([
+        (["adb", "-s", "ABC", "exec-out", "screencap"], (0, _png(720, 1280), b"")),
+    ])
+    dev = AdbDevice("ABC", runner=scripted, now_ns=lambda: 100)
+    dev.tap_width, dev.tap_height = 1280, 720       # 模拟 connect 时横屏污染
+    dev.screenshot_bytes()
+    assert (dev.tap_width, dev.tap_height) == (720, 1280)
+    # 尺寸没变时不写（避免无意义赋值，行为等价）
+    dev.screenshot_bytes()
+    assert (dev.tap_width, dev.tap_height) == (720, 1280)
+
+
 def test_adb_read_hierarchy_falls_back_to_file_when_tty_empty():
     """真机坑（T18a）：dump /dev/tty 返回空 → 必须回退 dump 到文件再 cat，并清理。"""
     xml = b"<hierarchy><node text='x' bounds='[0,0][1,1]'/></hierarchy>"

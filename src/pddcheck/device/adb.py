@@ -59,7 +59,14 @@ class Completed:
 
 
 def _subprocess_runner(argv, timeout_s):
-    p = subprocess.run(argv, capture_output=True, timeout=timeout_s, check=False)
+    # adb 不在 PATH / 进程超时都收敛成 Completed，绝不让 FileNotFoundError
+    # 冒到上层（旧脚本在这里是 rc69「找不到 adb」；生产预检会先拦，单测关掉预检）
+    try:
+        p = subprocess.run(argv, capture_output=True, timeout=timeout_s, check=False)
+    except FileNotFoundError as exc:
+        return Completed(127, b"", str(exc).encode("utf-8", "replace"))
+    except subprocess.TimeoutExpired:
+        return Completed(124, b"", b"timeout")
     return Completed(p.returncode, p.stdout, p.stderr)
 
 
@@ -67,7 +74,9 @@ class AdbDevice:
     def __init__(self, serial: str, *, runner=None, timeout_s: float = 20.0,
                  pkg: str = "com.xunmeng.pinduoduo", now_ns=None,
                  home_activity: str | None = None,
-                 launch_activity: str | None = None) -> None:
+                 launch_activity: str | None = None,
+                 connect_retries: int = 1,
+                 connect_retry_wait_s: float = 2.0) -> None:
         if not serial:
             raise AdbError("serial_required", "必须显式指定设备 serial，禁止自动选第一台")
         self.serial = serial
@@ -82,6 +91,9 @@ class AdbDevice:
         self.launch_activity = launch_activity
         self._run = runner or _subprocess_runner
         self._timeout_s = timeout_s
+        # 重连预算（旧 ensure_device 4 轮；默认 1 = 既有调用方/单测行为不变）
+        self._connect_retries = connect_retries
+        self._connect_retry_wait_s = connect_retry_wait_s
         # 真实单调时钟（纳秒）；领域对象要求时间戳 >= 1
         self._now = now_ns or (lambda: time.monotonic_ns())
         self.state_epoch = 0
@@ -92,7 +104,34 @@ class AdbDevice:
     def _adb(self, *args: str) -> Completed:
         return self._run(["adb", "-s", self.serial, *args], self._timeout_s)
 
-    def connect(self) -> str:
+    def connect(self, *, retries: int | None = None,
+                retry_wait_s: float | None = None) -> str:
+        """探测连接；retries>1 时按旧 ensure_device 的口径重连（2026-11-19 迁移）。
+
+        旧脚本（L647-659）：`adb start-server` + 4× `timeout 15 adb connect` +
+        sleep 2，全失败才 rc2。这里同一语义：失败先补一次 `adb connect <serial>`
+        （只对 TCP serial 有意义），等 retry_wait_s 再 get-state。
+        默认 1 = 不重试（单测/既有调用方行为不变）；生产用 4。
+        """
+        last: AdbError | None = None
+        retries = self._connect_retries if retries is None else retries
+        retry_wait_s = self._connect_retry_wait_s if retry_wait_s is None else retry_wait_s
+        for attempt in range(max(1, retries)):
+            try:
+                return self._connect_once()
+            except AdbError as exc:
+                last = exc
+                if exc.code in ("unauthorized", "serial_required"):
+                    raise                       # 授权/没 serial：重试也没用
+                if attempt + 1 >= max(1, retries):
+                    break
+                if ":" in self.serial:
+                    self._adb("connect", self.serial)
+                time.sleep(retry_wait_s)
+        assert last is not None
+        raise last
+
+    def _connect_once(self) -> str:
         c = self._adb("get-state")
         state = c.out.decode("utf-8", "replace").strip()
         if c.rc != 0:
@@ -134,12 +173,51 @@ class AdbDevice:
                           resumed_package=resumed.group(1) if resumed else None)
 
     def screenshot_bytes(self) -> bytes:
-        """只读取一帧像素（PNG bytes）；坏图抛 AdbError（不拿旧值凑）。干跑/测量用。"""
+        """只读取一帧像素（PNG bytes）；坏图抛 AdbError（不拿旧值凑）。干跑/测量用。
+
+        2026-11-23 教训（tap 几何自愈）：connect 探测那刻若被横屏 app（如崩铁
+        timer 04:00/游戏）占前台，tap_width/height 会冻成 1280×720；PDD 拉起后
+        屏幕回竖屏 720×1280，但 stages 路径不调 capture()，**没有任何机制刷新
+        几何**——当天所有「比例→像素」换算（锚点偏移/坐标兜底）全按横屏空间算
+        （实测锚点 y=318+dy×720、bag 兜底 (178,503)，与 run.log 逐条吻合）。
+        所以每帧读像素都顺手校准：png_size 本来就要解码，刷新零成本。
+        capture() 的更新保持不变（它是权威口径）；这里只是把同一事实提前到
+        StageRunner 实际走的读帧路径上。
+        """
         c = self._adb("exec-out", "screencap", "-p")
         if c.rc != 0:
             raise AdbError("screencap_failed", c.err.decode("utf-8", "replace")[:200])
-        png_size(c.out)                     # 严格解码校验
+        w, h = png_size(c.out)              # 严格解码校验（坏图抛，不拿旧值凑）
+        if w > 0 and h > 0 and (w, h) != (self.tap_width, self.tap_height):
+            self.tap_width, self.tap_height = w, h
         return c.out
+
+    def pid_of(self) -> int | None:
+        """app 主进程号（pidof）；进程不在/读不到 → None。
+
+        收尾验证用（11-18 铁律「确保关掉了」）：force-stop 后 pid 必须消失，
+        还在就是没关掉。读不到与「没有进程」同待遇——验证放行只认明确的空。
+        """
+        c = self._adb("shell", "pidof", self.pkg)
+        if c.rc != 0:
+            return None                     # pidof 无命中 rc=1：进程确实不在
+        text = c.out.decode("utf-8", "replace").strip()
+        if not text:
+            return None
+        try:
+            return int(text.split()[0])
+        except ValueError:
+            return None
+
+    def execute_stop_raw(self) -> None:
+        """裸 force-stop：不走 intent 校验（epoch/deadline 会拒掉崩溃时刻的动作）。
+
+        只给 _cmd_run 的异常兜底用（11-18 铁律：崩溃也不能把 PDD 留在手机上）。
+        失败抛 AdbError，由调用方决定吞不吞。
+        """
+        c = self._adb("shell", "am", "force-stop", self.pkg)
+        if c.rc != 0:
+            raise AdbError("force_stop_failed", c.err.decode("utf-8", "replace")[:200])
 
     def _classify(self, pkg: str, act: str, text: str) -> WindowKind:
         if "keyguard" in act.lower() or "StatusBar" in pkg:

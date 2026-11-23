@@ -643,3 +643,187 @@
 - **部署**：current=0.1.49（previous=0.1.48）。0.1.48 的锚点偏移缺陷已修，回滚价值低。
 - 教训：**「可读性/位置」都是时变量**——版式、横幅、OCR 逐帧抖动；锚点偏移类标定必须
   留多档 + 逐发裁决 + 证据落盘，单值标定在动态首页上撑不过三天。
+
+### 57. 2026-11-18 — 双 timer 抢机 + 入口词表漂移/落地校验过期（0.1.52–0.1.54）
+
+- **现象**：11-18 10:00 新旧两套同时触发（`pddcheck` 10:00:18、旧 `pdd.service` 10:00:20），
+  两个进程对同一部手机（192.168.1.110:16132）交叠点击 10:00:22–10:09:36。结果双失败：
+  pddcheck `rc4`（入口三连没进）、旧 `pdd.sh` `rc5`（福袋核实只认出固定坐标），两条推送。
+- **根因 1（调度）**：11-07 的接管只做了 `systemctl --user disable pdd.timer`，但
+  `home-lab.service` 里 `Wants=pdd.timer`——每次伞服务/会话启动都会把已 disable 的老 timer
+  重新拉起（journal 实证：11-16 21:36、11-17 19:08 各一次）。11-17 没撞是因为当天
+  `.done` 标记已存在、旧脚本早退；11-18 无标记 → 真跑 → 撞车。
+  修复：`home-lab.service` 删 `Wants=pdd.timer`（备份 `home-lab.service.bak-20261118-171234`）
+  + stop/disable `pdd.timer`；旧 `pdd.sh`/`pdd-ocr.conf`/旧 unit 全部移入
+  `~/Desktop/pdd-legacy-trash-20261118/`（40 项，不硬删）。保留新程序仍在读的
+  `pdd-pause`（账本）、`pdd-push.url`（端点）、`pdd-runs`（证据根 + 日标记）。
+- **根因 2（入口词表漂移）**：`cli/app.py` 的生产 specs 是硬编码，`subsidy` 别名被改成
+  `("百亿补贴","搜索补贴")`——**漏了旧脚本的「官方补贴」**。真机 psm11 把首页那条横幅读成
+  `入官方补贴`（conf 81，`补贴` 词框 (93,637)），两个字都不命中 → 文字路永远为空 →
+  只剩锚点（x 取最左列 = 36）→ 三连点空 → rc4。修复：别名补回 `官方补贴`、overlap 4、
+  region 对齐 profile（0,0.30,0.40,0.80）。修复后同一帧定位直接给出 (83,645)，与旧脚本一致。
+- **根因 3（落地校验过期）**：`_in_subsidy_channel` 要求「抽福袋 / 搜低价 / 精选+奢品馆」。
+  11-18 实测进对页后 psm6 把「奢品馆」读成 `Ages IK ga`、「抽福袋」整页一档读不出，
+  只认到「精选」→ 正确落地被判成错页、BACK 出去。修复：改为任一特征字
+  （抽福袋/搜低价/精选/奢品馆/百亿加倍补/百亿消费券/天天折扣/极速达）+ 旧脚本兜底
+  「焦点是 PDD 且已离开 MainFrame/Home」。
+- **顺带修的四条（老有新没有）**：
+  1. `--stages` 的入口/福袋段原来跑在日标记判定**之前**——「今天已签到」照样把手机拖进入口
+     （19:16 smoke test 实测连点）。改为 stages 前先判标记，命中则零业务动作，仅按 11-18
+     铁律关 app 并返回 `skipped=daily_marker`。
+  2. 动作级日志：每发 tap/back 打 `[ACT] tap (x,y) -> acknowledged`（旧脚本 `[STEP] … 点 83 645`）；
+     当天 rc4 复盘就卡在「点没点、点了哪儿」全无记录。
+  3. `facts.py` 词表补齐 `ALIAS_done/exchange/prize/pend` 四组（原来只认「今日已点亮 /
+     立即兑换 / 恭喜提前锁定」，「已使用 / 明日再来 / 明天再来」一个都不认，「PDD 已使用」
+     标题分支不可达）。
+  4. 环境预检 rc69（PATH 无 adb）/ rc78（无 tesseract，先推一条再退）+ `summary.txt`
+     （result/lit/rc/marker/ledger/delivered/date/evidence/screen/why/stages）。
+  另外：`bag/light/popup/take` 补 region 闸、light 补 `COORD_light` 兜底、
+  `is_home_page` 同时认 `MainFrameActivity`（旧 L1448）。
+- **真机验证**：0.1.52 补签 `18:45:28 ready → 18:46:10 entry:ok → 18:46:27 bag:ok →
+  18:48:17 exit=0 lit=3 marker=True delivered=sent`（`PDD ✅`，app 已关、pidof 空）；
+  0.1.54 标记在时 smoke test 1 秒级退出：`early_exit_close … closed=True`、run.log 零 `[ACT]`。
+- **部署**：current=0.1.55（0.1.52 补签 / 0.1.53 词表闸门 / 0.1.54 标记前移 /
+  0.1.55 specs 抽取）；timer 下次 11-19 10:00，仅此一套。新增
+  `tests/cli/test_specs_match_profile.py` 钉住 specs 的别名/overlap/region 与
+  profile 同值——防 11-18 这种硬编码漂移再犯。
+- **仍待迁移（审计清单，未做）**：band 通道/`psm_band_by_key` 生产未启用、`PILL_SCALES`
+  只跑 ×2、browse 段无横幅判定与复读、`FIND_RETRY_bag=12` 未实现、锁屏 rc3 探测、
+  设备重连预算、`run` 仍不读 `profile.toml`（硬编码 specs 与 profile 有漂移风险）、
+  `replay` 缺 manifest/events 落盘。详见 11-18 的 parity 审计表。
+
+### 58. 2026-11-19 — 自然基线确认 + 四项离线迁移落地（0.1.56）
+
+- **11-19 10:00 自然跑通过（0.1.55，唯一 timer、无并发）**：`exit=0 lit=3 rc=0
+  marker=True delivered=sent`（`PDD ✅`）。run.log 里动作日志把入口写法钉死了：
+  `[ACT] tap (74,625)`（文字路命中）→ `entry:ok` → `[ACT] tap (100,895)`（bag 坐标兜底）
+  → `bag:ok` → `verify: legacy_text_without_counter` → `close_verify: closed=True`。
+  这就是 11-18 修复在自然条件下的对照基线。
+- **FIND_RETRY_bag=12（旧 L67-69/L803-805）**：`StageRunner.open_bag` 改成
+  「seek + prove 共用读页预算」——认不到点就等 `seek_interval_s` 再读下一帧
+  （轮播换帧；**不按 BACK**，BACK 会把刚进的活动页退回频道页），认到点再点、最多
+  `prove_max` 次。`StagePolicy.seek_retry/seek_interval_s` 默认 1/0（47 案基线不变），
+  生产由 `PipelineConfig.bag_find_retry=12 / bag_find_interval_s=3.0` 灌入
+  （profile `targets.bag.find_retry/find_interval` 同值）。
+- **browse 前置判定（旧 L1229 `text_present browse`）**：点亮后先读一帧，认到
+  「浏览当前页面 / 即可点亮 / 滑动浏览」才滑；不是浏览页就**不滑**（白滑 15s 还会把页面滚走）。
+  这一帧的观察直接当 `AFTER_DIRECT` 喂给 verify（`pre_obs`），不额外多一次整页 OCR。
+- **band 通道：按老口径量过，决定不接**。量法完全照 `band_pass`：`REGION_bag`
+  裁片 + 2%/1.5% padding + `autocontrast(cutoff=1)` + 3× LANCZOS + psm7 再 psm11。
+  样本：11-19 的 `obs-02/03`（频道页）、`obs-04`（活动页）、11-18 入口帧，
+  关键词 `抽福袋/去抢购/已点亮/立即点亮`——**全部零命中**（整页 psm7 也是零命中；
+  psm11 在频道页能读「奢品馆」，psm6 能读「已点亮」）。结论：band 进生产只是每帧多两次
+  OCR、零收益，不接；等真出现「整页+裁片都读不出」的 miss 再回头量。
+- **replay 落盘（D05 的未完成半边）**：`EvidenceWriter` 新增 `manifest/event/tsv`——
+  每次运行写 `manifest.json`（run_id/date/profile）、`events.jsonl`
+  （`check_before` / `verify_observation` / `outcome`）、每通道 `obs-NN-<channel>.tsv`。
+  `pddcheck replay` 的 `load_run` 现在三项齐全（manifest/events/ocr_tsv），
+  闭环测试 `tests/storage/test_evidence_replay.py`：写证据 → `load_run` → `exact_replay`
+  得到 lit=3/OK；坏根目录只记 errors 不抛（I11）。
+- 测试：全量 passed（新增 replay 闭环 2 条；open_bag/browse 改动对既有 47 案基线零影响）。
+- **仍未迁**：`PILL_SCALES` 只跑 ×2 一档；锁屏 rc3 探测、设备掉线重连 rc2；
+  `run` 仍不读 `profile.toml`（靠 specs/profile 一致性测试挡漂移）；`AFTER_REENTER_BAG`
+  救场路未接线。
+
+### 59. 2026-11-20 — 锁屏 rc3 + 掉线重连 rc2 + 缺 adb 不崩栈（0.1.58）
+
+- **锁屏 rc3（旧 ABORT_IF_LOCKED，L705-714/L1549）**：`StageRunner` 新增可选
+  `focus_kind` 供给器（只读 `dumpsys window` 的窗口类，不打 OCR）；`ensure_ready`
+  在 wake + dismiss-keyguard 之后读一次焦点，仍是 `keyguard` → `StageFailure(3)`
+  收手，**一个业务动作都不放**。生产由 bootstrap 传
+  `lambda: getattr(device.focus(), "window_kind", None)`；读不到/异常不拦（不改变 rc7 路径）。
+- **掉线重连 rc2（旧 ensure_device，L647-659/L1546）**：`AdbDevice` 加
+  `connect_retries` / `connect_retry_wait_s`（默认 1/2.0，单测行为不变）；生产 4 轮。
+  `connect()` 失败时若是 TCP serial 先补 `adb connect <serial>` 再 get-state；
+  `unauthorized` / `serial_required` 不重试（重试无意义）。全失败 → rc2 **先推一条**
+  「PDD ❌ 设备掉线」再退出（B02 同款通知差异）。
+- **缺 adb 不崩栈（审计 #6）**：`_subprocess_runner` 把 `FileNotFoundError` /
+  `TimeoutExpired` 收敛成 `Completed(127/124)` → `AdbError("adb_failed")`，
+  不再把异常炸到 CLI；生产预检的 rc69 仍在派发前先拦。
+- 测试：`tests/workflow/test_lock_and_reconnect.py` 4 条（重连成功 / 重试用尽 / 锁屏 rc3 /
+  缺 adb 变 AdbError）；`test_run_wiring` 的 FakeAdb 改成 `**kw`（跟随构造签名）。
+- **仍未迁**：`PILL_SCALES` ×1 档（几何分通道，要在 `vision/source.py` 登记第二个
+  PILL_LIGHT 几何）、`AFTER_REENTER_BAG` 救场路、`run` 真接线 `profile.toml`。
+
+### 60. 2026-11-21 — 关闭核验假阳性（`closed=True` 但进程活了 4h）→ 两段观察窗（0.1.59）
+
+- **11-20 实证**：00:08 那轮真签（`exit=0 lit=3 marker=True delivered=sent`，`PDD ✅`）；
+  00:11 收尾打 `close_verify: closed=True`。但同一份证据里，手机侧
+  `com.xunmeng.pinduoduo` 主进程 **PID 5326 STIME=00:11:16**，一直活到 11-21 04:27（4 小时+）。
+  → 「跑完必须关掉」的铁律在**成功路径**上不成立；`closed=True` 是竞态假阳性。
+- **机理**：`ensure_app_closed` 原来只做「死 → 等 3s → 再验一次」。`:titan` 的 wakeup
+  alarm（ALARM_ACTION）这次出手在 ~+7s，正好落在观察窗外；之后流程照常
+  notify/退出，进程就留着了。11-19 那轮没暴露是运气（alarm 未到期）。
+- **真机复测（11-21 04:37）**：`am force-stop` 后 +3/+6/+9/+15s 四次抽样，pidof 与
+  ps 全空、未复活——说明 plain force-stop 本身可靠，**复活是 alarm 到期才发生的
+  时变量**，不能靠固定 3s 赌它。
+- **修复（0.1.59）**：`ensure_app_closed` 改为两段观察窗（`close_waits_s=(3,6)`，
+  共 ~9s，覆盖到 +9s）：每段结束都验，活着就 `_force_close_verified` 再杀一轮；
+  最后再验一次，仍活 → 最终兜底再杀并**如实返回 False**（推送正文会喊话）。
+  早退路径 `_force_close_quiet` 也改走同一个 `ensure_app_closed`（原来它只做单次
+  `_force_close_verified`，同样漏掉复活窗）。单测注入 `close_waits_s=(0,0)` 零等待。
+- 测试：`test_ensure_app_closed_kills_after_late_revival`（第一段死、第二段被拉活 →
+  必须再杀一轮）、`test_ensure_app_closed_reports_false_when_never_dies`（杀不动 → False）；
+  早退用例改用「进程活着」的 pid 序列，确认真会 stop。全量 passed。
+- 教训：**「关掉」是带观察期的断言，不是一次 `am force-stop` 的返回值**；
+  凡是依赖「某进程不在」的判定，都要写明观察窗长度和取样次数。
+
+### 61. 2026-11-21 — 三项「暂不迁」的判据（不是漏做）
+
+迁移的准入条件一直是两条：**有真实帧/真实失败证明这一项确实缺**，且**能在真机或
+离线帧上验收**。三项各自卡在不同的一条上：
+
+- **`PILL_SCALES` ×1 档**：现通道模型是「一个 `CoordinateSource` = 一份 TSV + 一份几何」，
+  `FrameObservation.ocr_texts` / `geometries` 都按 source 做键；同一 source 两档比例
+  要么改契约层（键里带 scale），要么新增 `PILL_LIGHT_X1` 这类 source。**收益没有证据**：
+  11-19 的 obs-04/05/06 用整页 psm6 已经读到「已点亮」，×1 档在当前版式上不多给任何命中。
+  准入：出现「整页 + ×2 都读不出 done/light」的真帧，再按那帧量 ×1。
+- **`AFTER_REENTER_BAG`**：它是 verify 阶梯里的**救场路**（进度读不到 + 落回频道页时
+  点「抽福袋」胶囊回活动页，旧 L1322-1327）。它是跨层的：verify 在 `flow`，点福袋在
+  `StageRunner`（`stages`），要接线得把 `open_bag` 抽成回调穿三层。**不接的失败形态是
+  rc6（不写标记、不误报成功）**，只是少一次救场。准入：真机出现「卡频道页 → rc6」的形状。
+- **`run` 真接线 `profile.toml`**：Profile 有 11 个 target（含 dialog/prize/pend/browse），
+  当前编排只消费 5 个；一次性接线等于把 flow/ocr 几十个默认值一起切（light overlap、
+  各 region、band/pill 参数），验收需要「历史帧基线回放逐帧不回退」。**已做的替身**是
+  `tests/cli/test_specs_match_profile.py`：钉住 specs 的 alias/overlap/region 与 profile 同值
+  （坐标允许生产覆盖），把 11-18 那类漂移挡在提交前。也就是说「值」已对齐，「通路」未换。
+
+一句话：**没有证据就改点击面，风险大于收益**；这三项等对应的真帧/失败样本出现再动。
+
+
+
+### 62. 2026-11-23 — 10:00 rc5 复盘：tap 几何被横屏 app 污染 + open_bag 坐标兜底漏禁（0.1.60）
+
+- **现象**：10:00 run `entry:ok → bag:rc5`（福袋页进不去/证明失败），marker 未写、app 已关、通知已发。
+  证据：`pdd-runs/2026-11-23/100001/`（run.log + 17 帧截图）。
+- **根因 1（tap 几何污染，本条主修）**：`_connect_once` 在 connect 时做**一次** screencap
+  探测 tap_width/height——那刻崩铁（starrail-rotate.timer 04:00 的残局？10:00 仍在前台，
+  stage-01 是 1280×720 横屏实锤）把几何冻成 1280×720。之后 PDD 拉起屏幕回竖屏
+  720×1280，但 stages 路径不调 capture()、`screenshot_bytes()` 只校验不刷新 → **没有任何
+  机制纠正**。全部「比例→像素」换算按横屏空间跑，与 run.log 逐条吻合：
+  - 5 发锚点 y=469/497/512/527/541 = 318 + dy×**720**（竖屏应为 318+dy×1280=576~715，昨天
+    100002 就是这样且一发命中）；
+  - bag 兜底 3 发 (178,503) = coord×(1280, **720**)（竖屏应为 (100,895)）；
+  - 顺带：若真跑到点亮，light 坐标会是 (1063,160)——x 超出 720 屏宽，x 越界。
+- **事故链**：锚点全点在竖屏首页商品行 → 点进店铺页（田头铺，NewPageActivity）→
+  `_entered_channel` 第 2 层「PDD 前台+非 Home/MainFrame」把店铺页当进对频道（entry 假 ok，
+  11-10 已知口径、本次被几何污染放大）→ open_bag 在店铺页认不到「抽福袋」→ 落坐标兜底
+  盲点 3 发（全在「老友回归」横幅上）→ 证明不了 → rc5。弹窗（免费商品待领取/我知道了/
+  立即领取）是店铺页上的**结果**不是原因。
+- **修复 1（geometry self-heal）**：`screenshot_bytes()` 解码 PNG 后同步刷新
+  tap_width/tap_height（尺寸变了才写）。每次读帧都校准：PDD 拉起后第一帧竖屏截图即
+  把几何掰回 720×1280，锚点/兜底/浏览手势全部恢复正确比例。capture() 语义不变。
+- **修复 2（open_bag 兑现 docstring）**：stages.py L295 的 docstring 自 T63 起就写着
+  「提供 extra_candidates 就禁用整页坐标兜底」，但代码 L321 把 spec 原样传进 `_locate`
+  （allow_coord 默认 True）——**注释与实现脱节**。本次与 enter_subsidy 同一修法：
+  `replace(spec, allow_coord=False)`。当天 3 发盲点正是这条漏网；若兑现，只会干净
+  rc5，不会点错。
+- **测试**：新增 2 条——`test_adb_screenshot_bytes_refreshes_stale_geometry`（横屏探测后
+  读竖屏帧自愈）、`test_open_bag_with_pill_candidates_never_blind_taps_coord`（裁片在场
+  +认不到字 → 零动作，绝不出现 (178,503)）。全量 **464 passed, 4 skipped**；
+  py_precheck PASS；ruff 与基线持平（4 文件 10 条全是存量）。
+- **部署**：release 0.1.60 → staging expand → current=0.1.60；`run --force` 真机补签
+  验证（结果见下一条）。
+- 教训：**「探测一次」的几何必须配「每帧校准」**——前台 app 会换、屏幕会转，任何
+  从截图推导的状态都不能假设它跨帧成立；docstring 写了「禁」而代码没禁，等于没禁
+  （与 T63 的假框教训同类：注释声称的不变量必须有测试钉住）。

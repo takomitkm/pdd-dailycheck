@@ -41,6 +41,7 @@ class PageView:
 class StagePolicy:
     def __init__(self, *, pkg: str, home_activity: str, entry_retry: int = 2,
                  prove_max: int = 3, min_conf: int = 40,
+                 seek_retry: int = 1, seek_interval_s: float = 0.0,
                  allow_coord_fallback: bool = True,
                  step_wait_s: float = 4.0, sleep=None,
                  restart_app: bool = True, focus_retry: int = 3,
@@ -49,6 +50,11 @@ class StagePolicy:
         self.home_activity = home_activity
         self.entry_retry = entry_retry
         self.prove_max = prove_max
+        # 轮播位寻找预算（旧 FIND_RETRY_bag=12 × FIND_INTERVAL_bag=3）：
+        # 「抽福袋」在频道页轮播里一帧有、一帧是消费券，认不到就等下一帧再认。
+        # 默认 1/0 = 不额外重试（47 案基线与单测保持原节拍）。
+        self.seek_retry = seek_retry
+        self.seek_interval_s = seek_interval_s
         self.min_conf = min_conf
         # 坐标兜底（旧脚本同款）：入口是图片、字认不到时用标定坐标。
         # 兜底只允许在**主线**（不在恢复链路）用——旧脚本的 I04/I05 口径。
@@ -72,10 +78,13 @@ class StagePolicy:
 
 
 class StageRunner:
-    def __init__(self, read_page, act, policy: StagePolicy) -> None:
+    def __init__(self, read_page, act, policy: StagePolicy, focus_kind=None) -> None:
         self._read = read_page
         self._act = act
         self.policy = policy
+        # focus_kind：可选供给器 ()->WindowKind|str，只读焦点窗口类（不打 OCR）。
+        # 用来实现旧脚本 rc3「手机锁屏就别瞎点」（2026-11-19 迁移补齐）。
+        self._focus_kind = focus_kind
 
     # ---- 弹窗：清掉挡页面的推广弹窗（用户 11-08 现场指引） ---------------
     def dismiss_popup(self, popup_spec: TargetLocateSpec | None = None,
@@ -140,8 +149,8 @@ class StageRunner:
             self.policy._sleep(self.policy.focus_retry_wait_s)
             v = self._read()
         if v.focus_package == self.policy.pkg and \
-                (v.focus_activity or "").endswith("HomeActivity"):
-            return                                     # 已在首页
+                (v.focus_activity or "").endswith(("HomeActivity", "MainFrameActivity")):
+            return                                     # 已在首页（旧 is_home_page 两个组件名都认）
         # 11-10 真机教训：PDD 任务栈会恢复到**陈旧店铺/促销页**（NewPageActivity），
         # 「任何 PDD 页可续跑」会让入口/福袋在错页上跑（entry 假 ok → bag rc5）。
         # 冷启动组件名修好后（T59），改为旧脚本 RESTART_APP 口径：**不在首页就
@@ -153,6 +162,15 @@ class StageRunner:
         self.policy._sleep(1.0)
         self._act("dismiss_keyguard", None)
         self.policy._sleep(1.0)
+        # rc3（旧脚本 ABORT_IF_LOCKED，L705-714/L1549）：wake+dismiss 之后仍是
+        # keyguard → 有密码锁着，再点也点不进去，直接报 3 收手（不虚放任何业务动作）。
+        if self._focus_kind is not None:
+            try:
+                kind = self._focus_kind()
+            except Exception:                     # noqa: BLE001 — 读不到就不拦
+                kind = None
+            if str(getattr(kind, "value", kind)) == "keyguard":
+                raise StageFailure(3, "手机锁屏（keyguard 未解除）")
         self._act("start", None)
         deadline = time.monotonic() + launch_wait_s
         launched = False
@@ -196,7 +214,7 @@ class StageRunner:
         attempts = self.policy.entry_retry + 1
         for attempt in range(attempts):
             v = self._read()
-            if v.focus_package == self.policy.pkg and _in_subsidy_channel(v.ocr_text):
+            if _entered_channel(v, self.policy):
                 return                                     # 已在补贴频道
             # **文字定位时禁用坐标兜底**（11-13）：否则 locate_all 会直接给一个
             # CONFIG_COORD 候选当 winner，锚点/坐标分支就永远轮不到。
@@ -213,7 +231,7 @@ class StageRunner:
                 self._act("tap", text_point)
                 self.policy.wait_step()                   # 等页面跳转（真机实测必需）
                 v2 = self._read()
-                if _in_subsidy_channel(v2.ocr_text):
+                if _entered_channel(v2, self.policy):
                     return
                 # 点错了 → 退掉，让下一轮在干净页面重来（pdd.sh 同款：点错就 BACK）
                 self._act("back", None)
@@ -239,7 +257,7 @@ class StageRunner:
                 self._act("tap", pt)
                 self.policy.wait_step()                   # 等跳转（真机实测：不等等于没点）
                 v2 = self._read()
-                if _in_subsidy_channel(v2.ocr_text):
+                if _entered_channel(v2, self.policy):
                     return
                 self._act("back", None)                   # 点错了 → 退掉再试
                 self.policy._sleep(1.0)
@@ -277,7 +295,14 @@ class StageRunner:
         注意（真机踩过）：一旦提供 extra_candidates，就**禁用整页坐标兜底**——
         bag 的 COORD 是活动页那颗的位置，在频道页盲点它会点到别处。
         """
-        for attempt in range(self.policy.prove_max):
+        # 轮播位寻找 + 证明（旧 pdd.sh：FIND_RETRY_bag=12 × FIND_INTERVAL_bag=3 找
+        # 「抽福袋」，PROVE_KEY=bag 拦误点）。两者共用一份读页预算：
+        #   认不到点 → 等 seek_interval_s 再读下一帧（轮播会换帧；**不按 BACK**，
+        #              BACK 会把刚进的活动页退回频道页，真机踩过 点→退→点 死循环）；
+        #   认到点但证明不了 → 再读再点，最多 prove_max 次。
+        max_reads = max(1, self.policy.seek_retry) + max(0, self.policy.prove_max - 1)
+        proofs = 0
+        for _ in range(max_reads):
             v = self._read()
             # 已在点亮活动页（生产 11-08 补签踩到：手机停在活动页、当天福袋已抽）
             # → open_bag 的目标已达成，直接通过（点亮段在当前页续跑）。
@@ -292,34 +317,62 @@ class StageRunner:
                         point = cand.tap_point
                         break
             if point is None:
-                # 整页兜底也走真帧；合成帧产不出坐标（见 enter_subsidy 注释）
-                point = self._locate(v, spec.key, {spec.key: spec})
-            if point is not None:
-                self._act("tap", point)
-                self.policy.wait_step()
-                v2 = self._read()
-                f = facts_from_text(v2.ocr_text)
-                # 判据是**页面文字**（旧脚本口径）：进度行 / 待兑换 / 已点亮 任一即证明。
-                # 不要求 activity 变化——活动页与频道页常常是同一个 NewPageActivity。
-                if f.progress_count is not None or f.pend_text or f.done_text:
-                    return                                 # 进对了福袋页
-                # 点完还证明不了：**不再盲目 BACK**（真机踩过：BACK 把已进的活动页退回
-                # 频道页，形成 点→退→点 的死循环）。只重新观察一轮。
+                # 整页兜底也走真帧；合成帧产不出坐标（见 enter_subsidy 注释）。
+                # docstring 口径兑现（2026-11-23 真机事故）：提供 extra_candidates
+                # 时**禁坐标兜底**——bag 的 COORD 是活动页那颗的位置，在错页上
+                # 盲点它会点到别处（当天 tap 几何又被横屏污染，3 发 (178,503)
+                # 全点在店铺页横幅上）。与 enter_subsidy 的 text_spec 同一修法。
+                text_spec = (spec if extra_candidates is None
+                             else replace(spec, allow_coord=False))
+                point = self._locate(v, spec.key, {spec.key: text_spec})
+            if point is None:
+                self.policy._sleep(self.policy.seek_interval_s)
                 continue
-            if attempt < self.policy.prove_max - 1:
-                self._act("back", None)                    # 轮播另一帧，退一步换一帧
+            self._act("tap", point)
+            self.policy.wait_step()
+            v2 = self._read()
+            f = facts_from_text(v2.ocr_text)
+            # 判据是**页面文字**（旧脚本口径）：进度行 / 待兑换 / 已点亮 任一即证明。
+            # 不要求 activity 变化——活动页与频道页常常是同一个 NewPageActivity。
+            if f.progress_count is not None or f.pend_text or f.done_text:
+                return                                 # 进对了福袋页
+            proofs += 1
+            if proofs >= max(1, self.policy.prove_max):
+                break
         raise StageFailure(5, "福袋页进不去/证明失败")
 
 
-def _in_subsidy_channel(text: str) -> bool:
-    """落地页是不是「百亿补贴」频道（11-10 真机教训）。
+# 频道特征字（任一命中即算进对页）。11-18 真机实测：频道页顶部横幅读得出
+# 「百亿加倍补」「百亿消费券」，页签读得出「精选」；而「奢品馆」被 psm6 读成
+# 「Ages IK ga」、「抽福袋」整页一档也读不出——旧判据要求「精选 AND 奢品馆」，
+# 会把**正确落地**判成错页（入口点对了也 BACK 出去，三连 rc4）。
+_CHANNEL_MARKERS = ("抽福袋", "搜低价", "精选", "奢品馆", "百亿加倍补",
+                    "百亿消费券", "天天折扣", "极速达")
 
-    不能只看 `activity != home_activity`：多多买菜/店铺/促销页也都是
-    NewPageActivity，会把「点错入口」误判成「进对了」（entry 假 ok → bag rc5）。
-    认频道特征字：抽福袋 / 搜低价 / 精选+奢品馆（首页是「推荐」不是「精选」，
-    且无抽福袋/搜低价，不会误判）。
+
+def _in_subsidy_channel(text: str) -> bool:
+    """落地页是不是「百亿补贴」频道（11-10 加固，11-18 放宽为任一特征字）。"""
+    return any(m in text for m in _CHANNEL_MARKERS)
+
+
+def _entered_channel(v: "PageView", policy: "StagePolicy") -> bool:
+    """点完入口之后：这一发到底有没有进对页。
+
+    判据两层（老脚本是第二层，11-10 起加了第一层）：
+    1. 页面上认到任一频道特征字 → 进对了；
+    2. 否则退回**老脚本口径**：焦点还在 PDD 且已不在首页（MainFrame/Home 之外）
+       就算进——`_in_subsidy_channel` 是加固，不是唯一判据。11-18 实测：
+       正确落地那页的「奢品馆/抽福袋」都读不出来，只靠第 1 层会自己把正确页
+       判成错页、连退三次报 rc4。第 2 层有 11-10 说过的误报面（买菜/店铺也是
+       NewPageActivity），但那是老流程一直在用的口径，误报止于下一段 bag 失败，
+       不会误点/误报成功。
     """
-    return ("抽福袋" in text) or ("搜低价" in text) or ("精选" in text and "奢品馆" in text)
+    if _in_subsidy_channel(v.ocr_text):
+        return True
+    act = v.focus_activity or ""
+    if v.focus_package != policy.pkg or not act:
+        return False
+    return not act.endswith(("HomeActivity", "MainFrameActivity"))
 
 
 class _Page:
