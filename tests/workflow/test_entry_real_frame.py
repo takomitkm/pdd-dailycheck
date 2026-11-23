@@ -119,3 +119,28 @@ def test_open_bag_with_real_frame_taps_word_box():
     r = StageRunner(lambda: seq.pop(0) if len(seq) > 1 else seq[0], Actor(), pol)
     r.open_bag(bag)
     assert ("tap", (465, 534)) in r._act.calls              # 词框中心 (435+30, 524+10)
+
+
+def test_open_bag_with_pill_candidates_never_blind_taps_coord():
+    """有裁片供给器时禁坐标兜底（docstring 口径兑现；2026-11-23 真机事故）。
+
+    事故链：tap 几何被横屏 app 污染（connect 时崩铁占前台 1280×720），错页上
+    open_bag 认不到字 → 落 CONFIG_COORD 候选 (178,503) 盲点 3 发 → rc5。
+    修复：extra_candidates 在场 = 文字路禁坐标兜底（与 enter_subsidy 同一修法），
+    认不到就 None → 等 seek_interval 再读，绝不盲点。
+    """
+    from pddcheck.perception import TargetLocateSpec as S
+    bag = S(key="bag", labels=("抽福袋", "去抢购"), min_overlap=3,
+            coord=(0.13889, 0.69922))                        # 若不禁，兜底=(178,503)@720×1280
+    pol = StagePolicy(pkg=PKG, home_activity=HOME, entry_retry=0, prove_max=2,
+                      seek_retry=0, seek_interval_s=0.0,
+                      step_wait_s=0, sleep=lambda s: None)
+    # 错页（店铺页弹窗）：真帧里没有「抽福袋/去抢购」，也没有任何 ACTIVITY 特征字
+    frame = _real_frame([(178, 480, "免费商品待领取"), (178, 503, "仅限今日有效")])
+    # 第二帧换成真活动页文本（修复后不盲点 → 证明不了 → rc5 是**合法**收场；
+    # 这里只断言「没点」，所以第二帧给活动页文本让流程正常走完不抛）
+    seq = [PageView(PKG, ACT, "免费商品待领取 仅限今日有效", frame=frame),
+           PageView(PKG, ACT, "3天内点亮4次必得")]
+    r = StageRunner(lambda: seq.pop(0) if len(seq) > 1 else seq[0], Actor(), pol)
+    r.open_bag(bag, extra_candidates=lambda: ())            # 裁片通道在场（空候选）
+    assert r._act.calls == []                                # 绝不出现 tap (178,503)

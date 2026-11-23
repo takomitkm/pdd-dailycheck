@@ -317,8 +317,14 @@ class StageRunner:
                         point = cand.tap_point
                         break
             if point is None:
-                # 整页兜底也走真帧；合成帧产不出坐标（见 enter_subsidy 注释）
-                point = self._locate(v, spec.key, {spec.key: spec})
+                # 整页兜底也走真帧；合成帧产不出坐标（见 enter_subsidy 注释）。
+                # docstring 口径兑现（2026-11-23 真机事故）：提供 extra_candidates
+                # 时**禁坐标兜底**——bag 的 COORD 是活动页那颗的位置，在错页上
+                # 盲点它会点到别处（当天 tap 几何又被横屏污染，3 发 (178,503)
+                # 全点在店铺页横幅上）。与 enter_subsidy 的 text_spec 同一修法。
+                text_spec = (spec if extra_candidates is None
+                             else replace(spec, allow_coord=False))
+                point = self._locate(v, spec.key, {spec.key: text_spec})
             if point is None:
                 self.policy._sleep(self.policy.seek_interval_s)
                 continue

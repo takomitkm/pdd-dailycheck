@@ -790,3 +790,40 @@
 
 一句话：**没有证据就改点击面，风险大于收益**；这三项等对应的真帧/失败样本出现再动。
 
+
+
+### 62. 2026-11-23 — 10:00 rc5 复盘：tap 几何被横屏 app 污染 + open_bag 坐标兜底漏禁（0.1.60）
+
+- **现象**：10:00 run `entry:ok → bag:rc5`（福袋页进不去/证明失败），marker 未写、app 已关、通知已发。
+  证据：`pdd-runs/2026-11-23/100001/`（run.log + 17 帧截图）。
+- **根因 1（tap 几何污染，本条主修）**：`_connect_once` 在 connect 时做**一次** screencap
+  探测 tap_width/height——那刻崩铁（starrail-rotate.timer 04:00 的残局？10:00 仍在前台，
+  stage-01 是 1280×720 横屏实锤）把几何冻成 1280×720。之后 PDD 拉起屏幕回竖屏
+  720×1280，但 stages 路径不调 capture()、`screenshot_bytes()` 只校验不刷新 → **没有任何
+  机制纠正**。全部「比例→像素」换算按横屏空间跑，与 run.log 逐条吻合：
+  - 5 发锚点 y=469/497/512/527/541 = 318 + dy×**720**（竖屏应为 318+dy×1280=576~715，昨天
+    100002 就是这样且一发命中）；
+  - bag 兜底 3 发 (178,503) = coord×(1280, **720**)（竖屏应为 (100,895)）；
+  - 顺带：若真跑到点亮，light 坐标会是 (1063,160)——x 超出 720 屏宽，x 越界。
+- **事故链**：锚点全点在竖屏首页商品行 → 点进店铺页（田头铺，NewPageActivity）→
+  `_entered_channel` 第 2 层「PDD 前台+非 Home/MainFrame」把店铺页当进对频道（entry 假 ok，
+  11-10 已知口径、本次被几何污染放大）→ open_bag 在店铺页认不到「抽福袋」→ 落坐标兜底
+  盲点 3 发（全在「老友回归」横幅上）→ 证明不了 → rc5。弹窗（免费商品待领取/我知道了/
+  立即领取）是店铺页上的**结果**不是原因。
+- **修复 1（geometry self-heal）**：`screenshot_bytes()` 解码 PNG 后同步刷新
+  tap_width/tap_height（尺寸变了才写）。每次读帧都校准：PDD 拉起后第一帧竖屏截图即
+  把几何掰回 720×1280，锚点/兜底/浏览手势全部恢复正确比例。capture() 语义不变。
+- **修复 2（open_bag 兑现 docstring）**：stages.py L295 的 docstring 自 T63 起就写着
+  「提供 extra_candidates 就禁用整页坐标兜底」，但代码 L321 把 spec 原样传进 `_locate`
+  （allow_coord 默认 True）——**注释与实现脱节**。本次与 enter_subsidy 同一修法：
+  `replace(spec, allow_coord=False)`。当天 3 发盲点正是这条漏网；若兑现，只会干净
+  rc5，不会点错。
+- **测试**：新增 2 条——`test_adb_screenshot_bytes_refreshes_stale_geometry`（横屏探测后
+  读竖屏帧自愈）、`test_open_bag_with_pill_candidates_never_blind_taps_coord`（裁片在场
+  +认不到字 → 零动作，绝不出现 (178,503)）。全量 **464 passed, 4 skipped**；
+  py_precheck PASS；ruff 与基线持平（4 文件 10 条全是存量）。
+- **部署**：release 0.1.60 → staging expand → current=0.1.60；`run --force` 真机补签
+  验证（结果见下一条）。
+- 教训：**「探测一次」的几何必须配「每帧校准」**——前台 app 会换、屏幕会转，任何
+  从截图推导的状态都不能假设它跨帧成立；docstring 写了「禁」而代码没禁，等于没禁
+  （与 T63 的假框教训同类：注释声称的不变量必须有测试钉住）。

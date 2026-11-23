@@ -173,11 +173,23 @@ class AdbDevice:
                           resumed_package=resumed.group(1) if resumed else None)
 
     def screenshot_bytes(self) -> bytes:
-        """只读取一帧像素（PNG bytes）；坏图抛 AdbError（不拿旧值凑）。干跑/测量用。"""
+        """只读取一帧像素（PNG bytes）；坏图抛 AdbError（不拿旧值凑）。干跑/测量用。
+
+        2026-11-23 教训（tap 几何自愈）：connect 探测那刻若被横屏 app（如崩铁
+        timer 04:00/游戏）占前台，tap_width/height 会冻成 1280×720；PDD 拉起后
+        屏幕回竖屏 720×1280，但 stages 路径不调 capture()，**没有任何机制刷新
+        几何**——当天所有「比例→像素」换算（锚点偏移/坐标兜底）全按横屏空间算
+        （实测锚点 y=318+dy×720、bag 兜底 (178,503)，与 run.log 逐条吻合）。
+        所以每帧读像素都顺手校准：png_size 本来就要解码，刷新零成本。
+        capture() 的更新保持不变（它是权威口径）；这里只是把同一事实提前到
+        StageRunner 实际走的读帧路径上。
+        """
         c = self._adb("exec-out", "screencap", "-p")
         if c.rc != 0:
             raise AdbError("screencap_failed", c.err.decode("utf-8", "replace")[:200])
-        png_size(c.out)                     # 严格解码校验
+        w, h = png_size(c.out)              # 严格解码校验（坏图抛，不拿旧值凑）
+        if w > 0 and h > 0 and (w, h) != (self.tap_width, self.tap_height):
+            self.tap_width, self.tap_height = w, h
         return c.out
 
     def pid_of(self) -> int | None:
