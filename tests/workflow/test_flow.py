@@ -30,7 +30,8 @@ def sender(status=200, body='{"code": 0}'):
 
 
 def deps(tmp_path, *, facts=None, obs=(), device=None, force=False,
-         lease_factory=None, notifier=None, endpoint="http://stub/send"):
+         lease_factory=None, notifier=None, endpoint="http://stub/send",
+         evidence_log=None):
     store = DailyStore(tmp_path / "runs", tmp_path / "pause")
     return RunDeps(
         device=device or FakeDevice(now_ns=lambda: 1000),
@@ -45,6 +46,7 @@ def deps(tmp_path, *, facts=None, obs=(), device=None, force=False,
         now_ns=lambda: 1000,
         lease_factory=lease_factory,
         force=force,
+        evidence_log=evidence_log,
     )
 
 
@@ -122,10 +124,30 @@ def test_unknown_execution_not_retried(tmp_path):
 
 def test_notify_failure_does_not_change_business_rc(tmp_path):
     obs = (VerifyObservation(VerifyStage.AFTER_DIRECT, after_count=3),)
+    log = []
     out = run_once(deps(tmp_path, facts={"before_count": 4, "tap_point": (1, 1)}, obs=obs,
-                       notifier=sender(500, "boom")))
+                       notifier=sender(500, "boom"), evidence_log=log.append))
     assert out.exit_code is ExitCode.OK and out.lit == 3   # 业务成功不受推送失败影响
     assert out.delivered == "http_error"
+    # 2026-12-02：失败诊断必须进 run.log——脱敏后的 http 码/错误尾巴不再丢
+    line = next(x for x in log if x.startswith("notify: "))
+    assert "http=500" in line and "error=boom" in line
+
+
+def test_notify_network_error_logs_diag(tmp_path):
+    """network_error（今天 11-25 的形状）也要留下 http/错误尾巴，而不是只有状态。"""
+    class NetFail:
+        def send(self, endpoint, title, desp):
+            from pddcheck.notify import DeliveryResult, DeliveryStatus
+            return DeliveryResult(DeliveryStatus.NETWORK_ERROR, 1, None, "<urlopen error timed out>")
+
+    obs = (VerifyObservation(VerifyStage.AFTER_DIRECT, after_count=3),)
+    log = []
+    run_once(deps(tmp_path, facts={"before_count": 4, "tap_point": (1, 1)}, obs=obs,
+                  notifier=NetFail(), evidence_log=log.append))
+    line = next(x for x in log if x.startswith("notify: "))
+    assert "network_error" in line and "error=<urlopen error timed out>" in line
+    assert "http=" not in line                          # 无 http 码时不硬凑字段
 
 
 def test_no_endpoint_means_no_send_but_success(tmp_path):

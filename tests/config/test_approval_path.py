@@ -16,18 +16,26 @@ def test_profile_bag_pill_channel_approved_value():
 
 
 def test_approved_profile_takes_precedence(tmp_path):
-    """批准后（profile 写入）：CLI 读取逻辑应取 profile 值，而不是 fallback。"""
+    """profile pending 的 pill_channel 覆盖内建默认——配置层的契约仍成立。
+
+    2026-12-02 起 app.py 生产路径不再读 TOML（wheel 从来没打进 profile），
+    这条只钉配置层的覆盖语义，不再冒充 app.py 的取值逻辑。
+    """
     text = V1.read_text(encoding="utf-8")
     patched = text.replace("pill_channel = [0.472, 0.375, 0.75, 0.4375]",
                            "pill_channel = [0.5, 0.4, 0.8, 0.45]", 1)
     f = tmp_path / "profile.toml"
     f.write_text(patched, encoding="utf-8")
     prof = load_profile(f)
-    pc = prof.target("bag").pill_channel
-    # 模拟 app.py 的取值逻辑
-    bag_pill = (pc, "color") if pc is not None else ((0.472, 0.375, 0.75, 0.4375), "color")
-    assert bag_pill == ((0.5, 0.4, 0.8, 0.45), "color")
-    assert bag_pill != ((0.472, 0.375, 0.75, 0.4375), "color")   # 不再是 fallback
+    assert prof.target("bag").pill_channel == (0.5, 0.4, 0.8, 0.45)
+
+
+def test_production_bag_pill_matches_approved_value():
+    """生产 bag_pill 常量必须等于用户 11-07 批准的真机值（app.py 不再读 TOML）。"""
+    from pddcheck.cli.app import BAG_PILL_APPROVED
+    assert BAG_PILL_APPROVED == ((0.472, 0.375, 0.75, 0.4375), "color")
+    prof = load_profile(V1)
+    assert BAG_PILL_APPROVED[0] == prof.target("bag").pill_channel
 
 
 def test_fallback_value_matches_real_device_measurement():

@@ -64,3 +64,21 @@ D01–D08 见 [acceptance.md §4](../docs/refactor-v2/acceptance.md)。本文件
   的展开结果不会被 bash 重新识别为赋值前缀，ONLY 非空时成为命令名。全量跑（ONLY 空）
   不触发，故此前未暴露。
 - 修正：改为显式 `export SBX_IN/SBX_ROOT/SBX_SIZE` + `[ -n "$ONLY" ] && export ONLY`。
+
+### C08 2026-12-02 — 生产 bag_pill 改显式批准常量（去掉永远失败的 profile 读取）
+- 证据：部署 site `/home/user/pddcheck-staging/releases/0.1.60/site/` 下没有
+  `profiles/pdd/v1/profile.toml`，`Path(__file__).parents[2]/profiles/...` 在 wheel 布局下
+  指向 site 根（已实测 exists=False）；`scripts/build_wheel.py:_files` 只打包
+  `src/pddcheck/**/*.py`，profile TOML 从来不进 wheel → `app.py` 那个 try 生产每次抛异常、
+  静默回退。仓库 profile 的 `pill_channel=(0.472,0.375,0.75,0.4375)` 与 fallback 同值。
+- 修正：模块级 `BAG_PILL_APPROVED` 明确写死批准值，`_cmd_run` 直接用；生产行为逐字不变。
+  测试 `test_production_bag_pill_matches_approved_value` 钉住常量与 profile 同值，
+  `test_approved_profile_takes_precedence` 改成只测配置层覆盖语义（不再冒充 CLI 逻辑）。
+
+### C09 2026-12-02 — notify 失败诊断进 run.log（D07 漏迁）
+- 证据：11-25 10:00 rc5 的 run.log 只有 `notify: network_error title=PDD ❌ 退出码 5`，
+  `DeliveryResult.error_tail`（sender 已脱敏）在 run.log/events.jsonl/journal 里都不存在；
+  旧 bash 版 11-02 特意补过 http/退出码/耗时/正文/错误五项，重构迁移只迁了成功判定。
+- 修正：`flow.py` 的 notify 行追加 `http=<code>`（非 None 时）与 `error=<脱敏尾巴>`
+  （非空时）；成功路径也带 http 码（与旧 bash 版一致），error_tail 为空则不打 error。新增两条测试钉住 http_error 与
+  network_error 两种形状的诊断留痕。

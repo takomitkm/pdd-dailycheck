@@ -15,6 +15,14 @@ from pddcheck.cli.exits import ExitCode
 from pddcheck.device.capabilities import Capability, offline_capabilities
 from pddcheck.replay import ReplayStatus, exact_replay, load_run, render_report, trace_replay
 
+# bag 裁片标定（ADR-003；用户 11-07 批准的频道页真机实测值，t18a-calibration-findings §2）。
+# 旧实现在 _cmd_run 里尝试 load_profile(profiles/pdd/v1/profile.toml)，但 wheel 只打包
+# src/pddcheck/**/*.py（scripts/build_wheel.py:_files），部署 site 里从来没有那份
+# TOML → 每次都抛异常静默回退。仓库 profile 与本常量同值，生产行为逐字不变；
+# 这里显式写死批准值，去掉那条永远走不通的分支（2026-12-02）。
+BAG_PILL_APPROVED: tuple[tuple[float, float, float, float], str] = (
+    (0.472, 0.375, 0.75, 0.4375), "color")
+
 
 @dataclass(frozen=True, slots=True)
 class CliResult:
@@ -114,18 +122,7 @@ def _cmd_run(args) -> CliResult:
     run_stages = bool(getattr(args, "stages", False))
     # light/done 右上按钮裁片（真机验证：pill inv×2 psm7 读「立即点亮/今日已点亮」conf 96）
     light_pill = ((0.597, 0.184, 1.0, 0.270), "inv")
-    # bag 裁片标定：优先读 profile 的 pill_channel（ADR-003；用户批准后写入即生效），
-    # 读不到再用真机验证过的 fallback（t18a-calibration-findings §2，(435,524)）。
-    bag_pill = None
-    if run_stages:
-        try:
-            from pddcheck.config.profile import load_profile
-            prof = load_profile(Path(__file__).resolve().parents[2] / "profiles"
-                                / "pdd" / "v1" / "profile.toml")
-            pc = prof.target("bag").pill_channel
-        except Exception:
-            pc = None
-        bag_pill = (pc, "color") if pc is not None else ((0.472, 0.375, 0.75, 0.4375), "color")
+    bag_pill = BAG_PILL_APPROVED if run_stages else None
     # 真机路径：点亮后浏览任务段（滑动 10s）——47 案基线不含此段，CLI 显式开
     browse_after_light = not bool(getattr(args, "dry_run", False))
     # 真机路径：终态效果（I06 最终 20 次下滑 + close_policy 下发 + last_activity）

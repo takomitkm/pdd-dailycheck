@@ -344,7 +344,13 @@ def run_once(deps: RunDeps) -> RunOutcome:
             delivery = DeliveryResult(DeliveryStatus.SKIPPED, 0, None, "dry-run")
         else:
             delivery = deps.notifier.send(deps.endpoint, title, body)
-        _evlog(deps, f"notify: {delivery.status.value} title={title}")
+        # D07 的失败诊断必须留痕：sender 已脱敏的 error_tail 只存在 DeliveryResult 里，
+        # 旧代码只打 status/title（今天 network_error 查不到任何原因）。带上 http_code
+        # 与错误尾巴；成功路径也带 http 码（与旧 bash 版一致），error_tail 空则不打（2026-12-02）。
+        diag = (f" http={delivery.http_code}" if delivery.http_code is not None else "")
+        if delivery.error_tail:
+            diag += f" error={delivery.error_tail}"
+        _evlog(deps, f"notify: {delivery.status.value} title={title}{diag}")
 
         if operational_failed:
             return RunOutcome(ExitCode.STATE_DIR_FAILED, lit, business_rc, title, body,
