@@ -85,6 +85,9 @@ class RunDeps:
     # 阶段失败后继续跑点亮会拿错页的事实做弱证明 → 误报 lit3）。
     stage_failure_rc: int | None = None
     stage_failure_why: str | None = None
+    # 执行期出错时前台已不是 PDD（被别的 app 抢走）：通知改走「今天没完成，需你重做」。
+    # str=读到的前台包名；None=未被抢/未检测（47 案基线与单测零影响）。
+    foreground_lost: str | None = None
     # 纯观察（--dry-run）：识别与决策照做，但**不执行任何业务动作、不写标记/账本、不推送**。
     # 用途：并行观察期只取证，确认新流程的判断与旧流程一致，而不代替签到。
     dry_run: bool = False
@@ -338,7 +341,8 @@ def run_once(deps: RunDeps) -> RunOutcome:
             pend_line=facts.get("pend_line"),
             pend_msg="", exc_msg="", verify_why="",
             last_activity=last_activity,
-            app_closed=app_closed_ok))
+            app_closed=app_closed_ok,
+            foreground_lost=getattr(deps, "foreground_lost", None)))
         if deps.dry_run:
             from pddcheck.notify import DeliveryResult, DeliveryStatus
             delivery = DeliveryResult(DeliveryStatus.SKIPPED, 0, None, "dry-run")

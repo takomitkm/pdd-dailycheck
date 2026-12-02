@@ -25,6 +25,9 @@ from pddcheck.vision.source import DeviceVisionSource
 from pddcheck.workflow.flow import RunDeps, RunOutcome, run_once
 from pddcheck.workflow.verify import VerifyObservation, VerifyStage
 
+# 包名常量（原来散在 StagePolicy/expected_package 两处）；前台丢失检测也要用它。
+PDD_PACKAGE = "com.xunmeng.pinduoduo"
+
 
 @dataclass(frozen=True, slots=True)
 class PipelineConfig:
@@ -266,7 +269,7 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
         from pddcheck.workflow.stages import (
             StageFailure, StagePolicy, StageRunner,
         )
-        policy = StagePolicy(pkg="com.xunmeng.pinduoduo", home_activity=cfg.home_activity,
+        policy = StagePolicy(pkg=PDD_PACKAGE, home_activity=cfg.home_activity,
                              entry_retry=cfg.entry_retry, prove_max=cfg.prove_max,
                              seek_retry=cfg.bag_find_retry,
                              seek_interval_s=cfg.bag_find_interval_s,
@@ -296,7 +299,7 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
                 deadline_ns=now_ns() + 30_000_000_000, reason=f"stage {kind}",
                 source_candidate_id=("stage-cand" if business else None),
                 target_key=("stage" if business else None),
-                expected_package=("com.xunmeng.pinduoduo" if business else None),
+                expected_package=(PDD_PACKAGE if business else None),
                 required_window_kind=(WindowKind.APP if business else None))
             receipt = device.execute(intent, point)
             # 动作级日志（2026-11-18 迁移补齐）：旧 pdd.sh 每一枪都打
@@ -467,6 +470,17 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
             stats["stage_failure"] = exc.why
             stats["stage_failure_rc"] = exc.rc
             _ev_log(evidence, f"stage FAILED rc{exc.rc}: {exc.why}")
+            # 2026-12-03：执行期出错后先查前台——被别的 app 抢走（如 CapsWriter 输入法）
+            # 就别再继续（本轮到此为止），通知改成「今天没完成、需你手动重做」。
+            # 读焦点本身失败不拦主流程（检测失败 ≠ 被抢前台）。
+            try:
+                f = device.focus()
+                seen = f.focused_package or f.resumed_package
+                if seen is not None and seen != PDD_PACKAGE:
+                    stats["foreground_lost"] = seen
+                    _ev_log(evidence, f"foreground lost: {seen} (expected {PDD_PACKAGE})")
+            except Exception as exc:                # noqa: BLE001 — 检测失败不改业务
+                _ev_log(evidence, f"foreground check skipped: {type(exc).__name__}")
         except KeyError as exc:                     # specs 缺键=配置错误，直接报
             stats["stages"].append(f"config_error:{exc}")
             _ev_log(evidence, f"config_error: {exc}")
@@ -482,6 +496,7 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
                    force=cfg.force, close_app_on_ok=cfg.close_app_on_ok,
                    stage_failure_rc=stats.get("stage_failure_rc"),
                    stage_failure_why=stats.get("stage_failure"),
+                   foreground_lost=stats.get("foreground_lost"),
                    dry_run=cfg.dry_run,
                    browse_after_light=cfg.browse_after_light,
                    execute_terminal_effects=cfg.execute_terminal_effects,

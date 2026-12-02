@@ -82,3 +82,16 @@ D01–D08 见 [acceptance.md §4](../docs/refactor-v2/acceptance.md)。本文件
 - 修正：`flow.py` 的 notify 行追加 `http=<code>`（非 None 时）与 `error=<脱敏尾巴>`
   （非空时）；成功路径也带 http 码（与旧 bash 版一致），error_tail 为空则不打 error。新增两条测试钉住 http_error 与
   network_error 两种形状的诊断留痕。
+
+### C10 2026-12-03 — 执行期出错时前台被抢 → 立即停止 + 专用通知
+- 证据：12-03 02:38 手动真机跑，`StageFailure rc4` 时 `last_activity=com.capswriter.tkm.ime.HostActivity`；
+  run.log 里 `back -> rejected` / `tap -> rejected` 反复出现——前台早被输入法抢走，
+  继续点没意义，但旧代码照旧重试到 rc4 并只发通用的「❌ 退出码 4」。
+- 修正：`bootstrap.py` 捕获 `StageFailure` 后读一次 `device.focus()`，`focused_package`
+  （或 `resumed_package`）非 PDD → 记 `stats["foreground_lost"]` + run.log 一行；
+  该标记经 `RunDeps.foreground_lost` 传入通知，`render_notification` 走新分支：
+  标题 `PDD ⚠️ 被抢前台`，正文「今天没完成…被别的 App 抢走了…需要你手动重做一次」，
+  末尾附抢走前台的包名供查证。焦点读取失败只记日志、
+  不改业务。`PDD_PACKAGE` 提成模块常量，替掉原来两处硬编码。
+- 边界：只覆盖 stages 段的 `StageFailure`（就绪/入口/福袋）；点亮段 rc6 不动
+  （那是「点了但进度没变小」，前台仍在 PDD 上，不是被抢）。测试零回归。

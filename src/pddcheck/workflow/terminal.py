@@ -24,8 +24,11 @@ class ClosePolicy(StrEnum):
     HOME_ONLY = "home_only"           # 已废除（旧 rc≠0 口径）——同上
 
 
-def notify_title(*, rc: int, lit: int | None, done_word: str | None) -> str:
-    """推送标题五档（她 10-27 定的口径：不带日期）。"""
+def notify_title(*, rc: int, lit: int | None, done_word: str | None,
+                 foreground_lost: str | None = None) -> str:
+    """推送标题（她 10-27 定的口径：不带日期；12-03 加被抢前台一档）。"""
+    if foreground_lost:
+        return "PDD ⚠️ 被抢前台"
     if lit == 2:
         return "PDD 需人工"
     if lit == 4:

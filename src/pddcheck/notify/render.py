@@ -26,6 +26,7 @@ class NotifyInput:
     last_activity: str | None = None   # 收尾前最后前台（None/空 → 「读不到」）
     proof_kind: str = ""               # 判定核给的证据档（正文措辞参考）
     app_closed: bool | None = None     # 11-18 铁律：收尾后 pidof 核验（None=没跑核验路径）
+    foreground_lost: str | None = None # 12-03：执行期出错时前台已不是 PDD（包名）
 
 
 def _last_act(last_activity: str | None) -> str:
@@ -47,9 +48,20 @@ def render_notification(inp: NotifyInput) -> tuple[str, str]:
     11-18 铁律：每个分支末尾都带 app 关闭核验句（app_closed=None 时无——
     dry-run/未开终态效果的场合不虚报）。
     """
-    title = notify_title(rc=inp.rc, lit=inp.lit, done_word=inp.done_word)
+    title = notify_title(rc=inp.rc, lit=inp.lit, done_word=inp.done_word,
+                         foreground_lost=inp.foreground_lost)
     ev = inp.evidence_dir
     close = _close_line(inp.app_closed)
+    if inp.foreground_lost:
+        body = (
+            "今天没完成：脚本打开拼多多开始做之后出了错，再查前台已经被别的 App 抢走了，"
+            "已立即停止，没继续做今天的。\n"
+            "需要你手动重做一次今天的签到。\n"
+            f"（抢走前台的 App：{inp.foreground_lost}）\n"
+            f"{close}\n"
+            f"证据 {ev}"
+        )
+        return title, body
     if inp.lit == 2:
         body = (
             "走到点亮那一步，屏幕上写的是「立即兑换」，脚本不代点。\n"

@@ -22,6 +22,15 @@ def _inp(**kw) -> NotifyInput:
 # --------------------------------------------------------------- 渲染
 
 
+def test_foreground_lost_overrides_rc_and_lit():
+    """12-03：执行期被抢前台 → 标题/正文都换成「今天没完成、需你重做」。"""
+    title, body = render_notification(_inp(
+        rc=4, lit=None, foreground_lost="com.capswriter.tkm.ime.HostActivity"))
+    assert title == "PDD ⚠️ 被抢前台"
+    assert "今天没完成" in body and "需要你手动重做一次" in body
+    assert "com.capswriter.tkm.ime.HostActivity" in body
+
+
 def test_lit2_body_mentions_manual_and_ledger():
     title, body = render_notification(_inp(lit=2, rc=0, exc_msg="账本已记 0"))
     assert title == "PDD 需人工"
