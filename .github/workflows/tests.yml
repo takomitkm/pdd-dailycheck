@@ -110,16 +110,20 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-ruff@v4
-      - run: ruff check src tests --select F,E9
-      # mypy strict：全仓 247 错（历史无注解债务），直接 gate 必挂；
-      # continue-on-error=只报不拦，留作趋势观察。收紧路径见 README。
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
           cache-dependency-path: pyproject.toml
-      - run: python -m pip install -q mypy
+      # 不用第三方 setup-ruff action（首推实证 astral-sh/setup-ruff 不存在）；
+      # pip 装并钉版本=门禁可复现（0.17.5 与本机清基线同版本）。
+      - run: python -m pip install -q "ruff==0.17.5"
+      - name: ruff gate (F,E9)
+        run: ruff check src tests --select F,E9
+      # mypy strict：全仓 247 错（历史无注解债务），直接 gate 必挂；
+      # continue-on-error=只报不拦，留作趋势观察。收紧路径见 C12。
+      - run: python -m pip install -q "mypy>=1.11"
       - name: mypy strict (advisory, not gating)
         continue-on-error: true
         run: mypy src/pddcheck
+
