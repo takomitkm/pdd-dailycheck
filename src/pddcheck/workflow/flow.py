@@ -15,9 +15,14 @@ import time
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from pddcheck.domain import ActionIntent, ActionKind, ActionReceipt, ExecutionStatus, WindowKind
 from pddcheck.exits import ExitCode, exit_for_outcome
-from pddcheck.domain import ActionKind, ActionIntent, ExecutionStatus, WindowKind
 from pddcheck.notify import NotificationSender, NotifyInput, render_notification
+from pddcheck.recovery.errors import (
+    ForegroundLost,
+    StorageHalt,
+    UnresolvedAction,
+)
 from pddcheck.storage import DailyStore, Journal, LockBusy
 from pddcheck.workflow.check_before import CheckBeforeKind, check_done_before_decision
 from pddcheck.workflow.terminal import terminal_plan
@@ -88,6 +93,12 @@ class RunDeps:
     # 执行期出错时前台已不是 PDD（被别的 app 抢走）：通知改走「今天没完成，需你重做」。
     # str=读到的前台包名；None=未被抢/未检测（47 案基线与单测零影响）。
     foreground_lost: str | None = None
+    # V3-A 恢复层（可选注入；**为 None 时行为与旧 run_once 逐字一致**——47 案基线不传）：
+    #   gateway=ActionGateway：点亮一枪改走「先记账后开枪」+ 派发前前台护栏；
+    #   supervisor=RecoverySupervisor：点亮后/核实前/收尾前的只读前台断言 + 检查点提交。
+    # 生产真机路径由 build_and_run 注入；None 时这些护栏全部跳过（零回归红线）。
+    gateway: object | None = None
+    supervisor: object | None = None
     # 纯观察（--dry-run）：识别与决策照做，但**不执行任何业务动作、不写标记/账本、不推送**。
     # 用途：并行观察期只取证，确认新流程的判断与旧流程一致，而不代替签到。
     dry_run: bool = False
@@ -158,116 +169,145 @@ def run_once(deps: RunDeps) -> RunOutcome:
             notes.append("--force：跳过日标记，其它边界照旧")
 
         # 3) 点前终态（含就绪/入口/福袋段；阶段失败→rc4/5 直接收尾）
+        #    V3-A：整段业务决策区（步骤 3–4）包在 ForegroundLost 捕获里——前台被抢
+        #    属最高优先级终止信号（BaseException 派生，穿透各 except Exception），
+        #    命中后**只改写为 rc7 + foreground_lost**，落到既有 C10 通知/收尾分支，
+        #    绝不重入/BACK/重启 PDD/重跑签到；成功路径（步骤 5 之后）不受影响。
         from pddcheck.workflow.stages import StageFailure
-        stage_rc: int | None = getattr(deps, "stage_failure_rc", None)
-        facts: dict = {}
-        pre = None
-        if stage_rc is not None:
-            notes.append(f"阶段失败 rc={stage_rc}：{getattr(deps, 'stage_failure_why', '')}")
-            _evlog(deps, f"stage_failure rc={stage_rc}: {getattr(deps, 'stage_failure_why', '')}")
-        else:
-            try:
-                facts = deps.screen.light_facts()
-                _evlog(deps, f"light_facts: done={facts.get('done_text')} "
-                       f"exchange={facts.get('exchange_text')} pend={facts.get('pend_text')} "
-                       f"before={facts.get('before_count')} tap={facts.get('tap_point')}")
-            except StageFailure as exc:
-                stage_rc = exc.rc
-                notes.append(f"阶段失败 rc={exc.rc}：{exc.why}")
-                _evlog(deps, f"stage_failure rc={exc.rc}: {exc.why}")
-
-        lit: int | None = None
-        rc = 0
-        if stage_rc is None:
-            pre = check_done_before_decision(
-                done_text=facts.get("done_text"),
-                exchange_text=facts.get("exchange_text"),
-                pend_text=facts.get("pend_text"),
-                before_count=facts.get("before_count"))
-            if pre.kind is CheckBeforeKind.DONE:
-                lit = 1
-            elif pre.kind is CheckBeforeKind.EXCHANGE:
-                lit = 2
-            elif pre.kind is CheckBeforeKind.PENDING:
-                lit = 4                  # pend 是 lit=4，进程码 0（acceptance §5）
-            elif deps.dry_run:
-                # 纯观察：本来会点这一枪，但**不点**（也不核实、不写标记）。
-                lit = 0
-                notes.append(f"dry-run：本来会点 {pre.before_count} 那一枪"
-                             f"（method={pre.kind.value}），本次不执行")
-            elif facts.get("tap_point") is None:
-                # 整页+裁片都定位不到「立即点亮」：两种可能——
-                # a) 已在**浏览任务页**（点完立即点亮后；该页横幅 OCR 读不出，
-                #    pdd.sh L243 实测「四档全瞎」，不能靠文本判定）；
-                # b) 页面被弹窗/其他覆盖。
-                # 滑动是**无害动作**（在 pdd 页面内滚动），滑满 10s 后再诚实核实：
-                # 点亮了 → lit3；没点亮 → rc6 不写标记（旧弱证明口径已废除）。
-                if deps.dry_run:
-                    notes.append("dry-run：定位不到「立即点亮」，本来会滑 15s 再核实，本次不滑")
-                    lit = 0
-                else:
-                    # 先读一帧判「是不是真的浏览任务页」（旧 text_present browse）；
-                    # 是才滑——不是就白滑 15s，还会把页面滚走。
-                    pre_obs = deps.screen.post_tap_observations()
-                    raw = getattr(deps.screen, "_last_raw_text", "")
-                    swipe_ok = False
-                    if _browse_present(raw):
-                        notes.append("定位不到「立即点亮」→ 浏览任务页，滑 15s 后核实")
-                        _evlog(deps, "light target not found -> browse page, swipe")
-                        swipe_ok = _browse_after_light(deps, notes)
-                        pre_obs = None            # 滑完必须重新观察
-                    else:
-                        notes.append("定位不到「立即点亮」且没认到浏览任务页 → 不滑，直接核实")
-                        _evlog(deps, "light not found, not browse page -> verify only")
-                    obs = _verify_after_light(deps, notes, browsed=swipe_ok,
-                                              verify_ladder=getattr(deps, "verify_ladder", False),
-                                              pre_obs=pre_obs)
-                    decision = verify_light_decision(pre.before_count, facts.get("tap_method", "ocr"), obs)
-                    rc, lit = decision.rc, decision.lit
-                    notes.append(f"核实：{decision.proof_kind.value} — {decision.why}"
-                                 + ("（浏览滑动已执行）" if swipe_ok else ""))
-                    _evlog(deps, f"verify: {decision.proof_kind.value} {decision.why}")
+        fg_intruder: str | None = getattr(deps, "foreground_lost", None)
+        try:
+            stage_rc: int | None = getattr(deps, "stage_failure_rc", None)
+            facts: dict = {}
+            pre = None
+            if stage_rc is not None:
+                notes.append(f"阶段失败 rc={stage_rc}：{getattr(deps, 'stage_failure_why', '')}")
+                _evlog(deps, f"stage_failure rc={stage_rc}: {getattr(deps, 'stage_failure_why', '')}")
             else:
-                # 4) 点亮一枪 + 核实
-                intent = _make_tap_intent(deps, facts)
-                _evlog(deps, f"tap light at {facts.get('tap_point')}")
-                receipt = deps.device.execute(intent, facts.get("tap_point"))
-                if deps.journal is not None:
-                    deps.journal.record_intent(intent.action_id, "tap",
-                                               {"target": "light", "state_epoch": deps.device.state_epoch,
-                                                "before_count": pre.before_count})
-                    deps.journal.record_receipt(intent.action_id, receipt.status.value, receipt.error_code)
-                if receipt.status is ExecutionStatus.UNKNOWN_EXECUTION:
-                    notes.append(f"动作执行状态未知（{receipt.error_code}），不重发按无法核实")
-                    rc, lit = 1, None
-                else:
-                    # 4.5) 点亮后的**浏览任务段**（生产 11-08 晚实测：点「立即点亮」
-                    # 后跳到浏览页「滑动浏览当前页面10秒即可点亮」——必须滚动才算点亮。
-                    # 旧脚本 I06 同款：最终 20 次下滑）。做完再核实。
-                    swipe_ok = False
-                    pre_obs = None
-                    if getattr(deps, "browse_after_light", False):
+                try:
+                    facts = deps.screen.light_facts()
+                    _evlog(deps, f"light_facts: done={facts.get('done_text')} "
+                           f"exchange={facts.get('exchange_text')} pend={facts.get('pend_text')} "
+                           f"before={facts.get('before_count')} tap={facts.get('tap_point')}")
+                except StageFailure as exc:
+                    stage_rc = exc.rc
+                    notes.append(f"阶段失败 rc={exc.rc}：{exc.why}")
+                    _evlog(deps, f"stage_failure rc={exc.rc}: {exc.why}")
+
+            lit: int | None = None
+            rc = 0
+            if stage_rc is None:
+                pre = check_done_before_decision(
+                    done_text=facts.get("done_text"),
+                    exchange_text=facts.get("exchange_text"),
+                    pend_text=facts.get("pend_text"),
+                    before_count=facts.get("before_count"))
+                if pre.kind is CheckBeforeKind.DONE:
+                    lit = 1
+                elif pre.kind is CheckBeforeKind.EXCHANGE:
+                    lit = 2
+                elif pre.kind is CheckBeforeKind.PENDING:
+                    lit = 4                  # pend 是 lit=4，进程码 0（acceptance §5）
+                elif deps.dry_run:
+                    # 纯观察：本来会点这一枪，但**不点**（也不核实、不写标记）。
+                    lit = 0
+                    notes.append(f"dry-run：本来会点 {pre.before_count} 那一枪"
+                                 f"（method={pre.kind.value}），本次不执行")
+                elif facts.get("tap_point") is None:
+                    # 整页+裁片都定位不到「立即点亮」：两种可能——
+                    # a) 已在**浏览任务页**（点完立即点亮后；该页横幅 OCR 读不出，
+                    #    pdd.sh L243 实测「四档全瞎」，不能靠文本判定）；
+                    # b) 页面被弹窗/其他覆盖。
+                    # 滑动是**无害动作**（在 pdd 页面内滚动），滑满 10s 后再诚实核实：
+                    # 点亮了 → lit3；没点亮 → rc6 不写标记（旧弱证明口径已废除）。
+                    if deps.dry_run:
+                        notes.append("dry-run：定位不到「立即点亮」，本来会滑 15s 再核实，本次不滑")
+                        lit = 0
+                    else:
+                        # 先读一帧判「是不是真的浏览任务页」（旧 text_present browse）；
+                        # 是才滑——不是就白滑 15s，还会把页面滚走。
                         pre_obs = deps.screen.post_tap_observations()
                         raw = getattr(deps.screen, "_last_raw_text", "")
+                        swipe_ok = False
                         if _browse_present(raw):
-                            _evlog(deps, "browse page present -> swipe")
+                            notes.append("定位不到「立即点亮」→ 浏览任务页，滑 15s 后核实")
+                            _evlog(deps, "light target not found -> browse page, swipe")
                             swipe_ok = _browse_after_light(deps, notes)
-                            pre_obs = None
+                            pre_obs = None            # 滑完必须重新观察
                         else:
-                            notes.append("点亮后没认到浏览任务页 → 不滑")
-                            _evlog(deps, "not a browse page -> skip swipe")
-                    obs = _verify_after_light(deps, notes, browsed=swipe_ok,
-                                              verify_ladder=getattr(deps, "verify_ladder", False),
-                                              pre_obs=pre_obs)
-                    decision = verify_light_decision(pre.before_count, facts.get("tap_method", "ocr"), obs)
-                    rc, lit = decision.rc, decision.lit
-                    _evlog(deps, f"verify: {decision.proof_kind.value} {decision.why}")
-                    if decision.tap_point is not None and not deps.dry_run:
-                        # G3：奖励浮层在场=点着了的凭据，顺手把「开心收下」点掉
-                        #（契约 L197：只有奖励浮层证明分支允许 take；判定核给点才许点）
-                        _take_prize(deps, decision.tap_point, notes)
-                    notes.append(f"核实：{decision.proof_kind.value} — {decision.why}"
-                                 + ("（浏览段已执行）" if swipe_ok else ""))
+                            notes.append("定位不到「立即点亮」且没认到浏览任务页 → 不滑，直接核实")
+                            _evlog(deps, "light not found, not browse page -> verify only")
+                        obs = _verify_after_light(deps, notes, browsed=swipe_ok,
+                                                  verify_ladder=getattr(deps, "verify_ladder", False),
+                                                  pre_obs=pre_obs)
+                        decision = verify_light_decision(pre.before_count, facts.get("tap_method", "ocr"), obs)
+                        rc, lit = decision.rc, decision.lit
+                        notes.append(f"核实：{decision.proof_kind.value} — {decision.why}"
+                                     + ("（浏览滑动已执行）" if swipe_ok else ""))
+                        _evlog(deps, f"verify: {decision.proof_kind.value} {decision.why}")
+                else:
+                    # 4) 点亮一枪 + 核实
+                    # §2.2/契约 §10：派发**前**跨 run 未决门禁——生产 journal 是 append-only
+                    # 单文件，prior 未决 LIGHT/TAKE（上次崩溃留下）在换新 ActionId 的新 run 里
+                    # 仍在 unresolved 中。存在则绝不重发同类可能生效动作：抛 UnresolvedAction，
+                    # 在下方统一转「只读核实/按无法核实收手」（不点、不写标记）。无 supervisor
+                    #（47 案基线）→ 不查，逐字旧行为。
+                    if deps.supervisor is not None:
+                        deps.supervisor.assert_no_prior_unresolved()
+                    intent = _make_tap_intent(deps, facts)
+                    _evlog(deps, f"tap light at {facts.get('tap_point')}")
+                    receipt = _dispatch_light(deps, intent, facts, pre)
+                    # §9.5：点亮后、核实前再确认一次前台（gateway/supervisor 在场才查）。
+                    if deps.supervisor is not None:
+                        deps.supervisor.check_foreground()
+                        deps.supervisor.commit("LIGHT_DISPATCHED",
+                                               receipt.status.value)
+                    if receipt.status is ExecutionStatus.UNKNOWN_EXECUTION:
+                        notes.append(f"动作执行状态未知（{receipt.error_code}），不重发按无法核实")
+                        rc, lit = 1, None
+                    else:
+                        # 4.5) 点亮后的**浏览任务段**（生产 11-08 晚实测：点「立即点亮」
+                        # 后跳到浏览页「滑动浏览当前页面10秒即可点亮」——必须滚动才算点亮。
+                        # 旧脚本 I06 同款：最终 20 次下滑）。做完再核实。
+                        swipe_ok = False
+                        pre_obs = None
+                        if getattr(deps, "browse_after_light", False):
+                            pre_obs = deps.screen.post_tap_observations()
+                            raw = getattr(deps.screen, "_last_raw_text", "")
+                            if _browse_present(raw):
+                                _evlog(deps, "browse page present -> swipe")
+                                swipe_ok = _browse_after_light(deps, notes)
+                                pre_obs = None
+                            else:
+                                notes.append("点亮后没认到浏览任务页 → 不滑")
+                                _evlog(deps, "not a browse page -> skip swipe")
+                        obs = _verify_after_light(deps, notes, browsed=swipe_ok,
+                                                  verify_ladder=getattr(deps, "verify_ladder", False),
+                                                  pre_obs=pre_obs)
+                        decision = verify_light_decision(pre.before_count, facts.get("tap_method", "ocr"), obs)
+                        rc, lit = decision.rc, decision.lit
+                        _evlog(deps, f"verify: {decision.proof_kind.value} {decision.why}")
+                        if decision.tap_point is not None and not deps.dry_run:
+                            # G3：奖励浮层在场=点着了的凭据，顺手把「开心收下」点掉
+                            #（契约 L197：只有奖励浮层证明分支允许 take；判定核给点才许点）
+                            _take_prize(deps, decision.tap_point, notes)
+                        if deps.supervisor is not None and lit is not None:
+                            deps.supervisor.commit("LIGHT_VERIFIED", f"lit={lit}")
+                        notes.append(f"核实：{decision.proof_kind.value} — {decision.why}"
+                                     + ("（浏览段已执行）" if swipe_ok else ""))
+        except ForegroundLost as exc:
+            # 前台被抢：改写为 rc7 + 抢占包名，落入下方既有 C10 收尾/通知。
+            stage_rc = 7
+            fg_intruder = exc.intruder_package
+            facts, pre, lit, rc = {}, None, None, 0
+            notes.append(f"前台被抢（{fg_intruder}）：立即停止业务，转 C10")
+            _evlog(deps, f"foreground_lost during run: {fg_intruder}")
+        except UnresolvedAction as exc:
+            # §2.2：存在跨 run 未决业务动作 → 绝不重发，按无法核实收手（rc 内部 1 →
+            # 用户 6，不写标记）。这是「不确定动作不因新 run 被盲目重复执行」的落实。
+            stage_rc = None
+            facts, pre, lit, rc = {}, None, None, 1
+            notes.append(f"未决动作（{list(exc.action_ids)}）：本轮不点新枪，按无法核实")
+            _evlog(deps, f"unresolved prior actions: {list(exc.action_ids)}")
 
         # 内部 verify 的 rc=1（未过）对用户是 6（LIGHT_NOT_APPLIED）——acceptance §5
         business_rc = stage_rc if stage_rc is not None else (6 if rc == 1 else rc)
@@ -296,6 +336,16 @@ def run_once(deps: RunDeps) -> RunOutcome:
                         raise OSError("账本写入失败")
                     ledger_written = plan.ledger_write
                     _evlog(deps, f"ledger written: {ledger_written}")
+                # RUN_COMMITTED 检查点：此时权威成功记录（日标记）已落盘，检查点只是
+                # 给「万一后续崩溃也不该重跑」加一层。此处的写失败**降级为 note**——不能
+                # 因为恢复用的补充状态没写成就把一次真正成功的签到改判成失败（I11 同款）。
+                # 在途检查点（APP_READY/LIGHT_*）仍是 fail-closed 穿透，见上。
+                if deps.supervisor is not None:
+                    try:
+                        deps.supervisor.commit("RUN_COMMITTED",
+                                               f"marker={marker_written} ledger={ledger_written}")
+                    except StorageHalt as ch_exc:
+                        notes.append(f"RUN_COMMITTED 检查点未落盘（日标记已成功，忽略）：{ch_exc}")
             except OSError as exc:
                 # D04：业务成功但状态落盘失败 → 进程码 73，业务 rc 另存，绝不虚称已写
                 operational_failed = True
@@ -334,6 +384,8 @@ def run_once(deps: RunDeps) -> RunOutcome:
             _evlog(deps, f"close_verify: closed={app_closed_ok}")
 
         # 8) 通知（失败不改业务 rc——I11）
+        #    foreground_lost 取两者之一：bootstrap 段已带的（StageFailure 路径检测），
+        #    或本轮 run_once 业务区里现场捕获的 ForegroundLost（点亮/核实/收尾前检测到）。
         title, body = render_notification(NotifyInput(
             rc=business_rc, lit=lit, evidence_dir=deps.evidence_dir,
             steps=deps.steps_label, done_word=done_word,
@@ -342,7 +394,7 @@ def run_once(deps: RunDeps) -> RunOutcome:
             pend_msg="", exc_msg="", verify_why="",
             last_activity=last_activity,
             app_closed=app_closed_ok,
-            foreground_lost=getattr(deps, "foreground_lost", None)))
+            foreground_lost=fg_intruder))
         if deps.dry_run:
             from pddcheck.notify import DeliveryResult, DeliveryStatus
             delivery = DeliveryResult(DeliveryStatus.SKIPPED, 0, None, "dry-run")
@@ -390,7 +442,11 @@ def _verify_after_light(deps: RunDeps, notes: list, *, browsed: bool,
     观察交给 verify_light_decision 按旧阶梯判。
     """
     if not verify_ladder:
-        return pre_obs if pre_obs is not None else deps.screen.post_tap_observations()
+        obs = pre_obs if pre_obs is not None else deps.screen.post_tap_observations()
+        # §9.5：核实（verify_light_decision）前再确认前台——被抢则立即穿透终止，
+        # 不再做 BACK/点击/重启（ForegroundLost 是 BaseException，穿透所有 except）。
+        _fg_guard(deps)
+        return obs
 
     obs: list[VerifyObservation] = []
     if browsed:
@@ -443,7 +499,26 @@ def _locate_on_screen(deps: RunDeps, notes: list, key: str) -> tuple[int, int] |
         return None
 
 
+def _dispatch_action(deps: RunDeps, intent: ActionIntent, point=None,
+                     detail: dict | None = None) -> object:
+    """受控动作派发（V3-A §5/§2.1）：有 gateway → 走网关（先记账 + 派发前前台护栏，
+    ForegroundLost 以 BaseException 穿透本层与所有 except Exception）；无 gateway →
+    直接 device.execute（47 案基线，行为逐字不变）。返回 ActionReceipt。"""
+    if deps.gateway is not None:
+        return deps.gateway.dispatch(intent, point, detail=detail).receipt
+    return deps.device.execute(intent, point)
+
+
+def _fg_guard(deps: RunDeps) -> None:
+    """只读前台断言：有 supervisor 时查一次，被抢则 ForegroundLost 穿透（§9 各护栏点）。
+    无 supervisor（47 案基线）→ 空操作，零回归。"""
+    sup = getattr(deps, "supervisor", None)
+    if sup is not None:
+        sup.check_foreground()
+
+
 def _stage_back(deps: RunDeps, notes: list, reason: str) -> None:
+    _fg_guard(deps)
     try:
         intent = ActionIntent(
             action_id=f"{deps.run_id}-back-{deps.now_ns()}",
@@ -452,12 +527,15 @@ def _stage_back(deps: RunDeps, notes: list, reason: str) -> None:
             geometry_revision=0, deadline_ns=deps.now_ns() + 15_000_000_000,
             reason=reason, source_candidate_id="verify-back", target_key="verify",
             expected_package="com.xunmeng.pinduoduo", required_window_kind=WindowKind.APP)
-        deps.device.execute(intent, None)
-    except Exception as exc:
+        _dispatch_action(deps, intent, None,
+                         detail={"target": "verify", "op": "back"})
+    except Exception as exc:                        # noqa: BLE001 — 技术失败不挡核实
+        # ForegroundLost 是 BaseException，不会被这里吞——§9.7 要求它必须穿透。
         notes.append(f"BACK 被拒（继续核实）：{exc}")
 
 
 def _tap_point(deps: RunDeps, point: tuple[int, int], reason: str, notes: list) -> None:
+    _fg_guard(deps)
     try:
         intent = ActionIntent(
             action_id=f"{deps.run_id}-tap-{deps.now_ns()}",
@@ -466,10 +544,13 @@ def _tap_point(deps: RunDeps, point: tuple[int, int], reason: str, notes: list) 
             geometry_revision=0, deadline_ns=deps.now_ns() + 15_000_000_000,
             reason=reason, source_candidate_id="verify-tap", target_key="verify",
             expected_package="com.xunmeng.pinduoduo", required_window_kind=WindowKind.APP)
-        receipt = deps.device.execute(intent, point)
+        receipt = _dispatch_action(deps, intent, point,
+                                   detail={"target": "verify", "op": "tap"})
         # 成功/拒绝都留痕（真机查因需要「这一枪到底打没打成」）
-        notes.append(f"{reason}（{point}，{receipt.status.value}）")
-    except Exception as exc:
+        if receipt is not None:
+            notes.append(f"{reason}（{point}，{receipt.status.value}）")
+    except Exception as exc:                        # noqa: BLE001 — 技术失败不挡核实
+        # ForegroundLost（BaseException）在此穿透——§9.8 要求 _tap_point 不吞前台丢失。
         notes.append(f"点 {point} 被拒（继续核实）：{exc}")
 
 
@@ -487,7 +568,7 @@ def _browse_present(raw: str) -> bool:
     return any(k in raw for k in ("浏览当前页面", "即可点亮", "滑动浏览"))
 
 
-def _browse_after_light(deps: "RunDeps", notes: list) -> bool:
+def _browse_after_light(deps: RunDeps, notes: list) -> bool:
     """点亮后的浏览任务（生产 11-08 实测：点「立即点亮」后进入
     「滑动浏览当前页面10秒即可点亮」页面，必须滚动 10 秒才真正点亮）。
 
@@ -513,6 +594,7 @@ def _browse_after_light(deps: "RunDeps", notes: list) -> bool:
     ok = 0
     max_swipes = 60
     while time.monotonic() - t0 < 15.0 and ok < max_swipes:
+        _fg_guard(deps)                               # §9.6：每滑前确认前台，被抢即穿透
         try:
             intent = ActionIntent(
                 action_id=f"{deps.run_id}-browse-{ok}-{deps.now_ns()}",
@@ -524,7 +606,8 @@ def _browse_after_light(deps: "RunDeps", notes: list) -> bool:
                 target_key="browse",
                 expected_package="com.xunmeng.pinduoduo",
                 required_window_kind=WindowKind.APP)
-            deps.device.execute(intent, (bx, y1, bx, y2, dur_ms))
+            _dispatch_action(deps, intent, (bx, y1, bx, y2, dur_ms),
+                             detail={"target": "browse", "op": "swipe", "n": ok})
             ok += 1
         except InvalidDomain as exc:
             notes.append(f"浏览段第 {ok + 1} 次滑动被拒：{exc}")
@@ -550,6 +633,35 @@ def _make_tap_intent(deps: RunDeps, facts: dict) -> ActionIntent:
         required_window_kind=WindowKind.APP,
         allow_coord=facts.get("tap_method") == "coord",
     )
+
+
+def _dispatch_light(deps: RunDeps, intent: ActionIntent, facts: dict, pre) -> object:
+    """点亮一枪的派发。**有 gateway → 走 ActionGateway**（先记账后开枪 + 派发前前台护栏，
+    开枪前抓 state_epoch 落 intent，§5/§2.1）；**无 gateway → 走旧路径但同样先记账后开枪**
+    （修 §5 的 journal 顺序 bug；旧 run_once 的 `execute→record_intent` 会把崩溃时的
+    未决动作丢掉）。两条路都返回 receipt。"""
+    if deps.gateway is not None:
+        res = deps.gateway.dispatch(
+            intent, facts.get("tap_point"),
+            detail={"target": "light", "state_epoch": getattr(deps.device, "state_epoch", 0),
+                    "before_count": pre.before_count})
+        if res.blocked:
+            # FOCUS_UNAVAILABLE（读不到焦点）：不重发、不猜测——按无法核实（rc6）收。
+            # 注意这不是「被抢」（被抢已在前台护栏里穿透 ForegroundLost）。
+            return ActionReceipt(intent.action_id, ExecutionStatus.UNKNOWN_EXECUTION,
+                                 max(1, deps.now_ns()), max(1, deps.now_ns()),
+                                 "focus_unavailable_blocked")
+        return res.receipt
+    # 无 gateway（47 案基线/纯单测）：保持行为，但修正记账顺序（§5）——先记账后开枪。
+    if deps.journal is not None:
+        deps.journal.record_intent(intent.action_id, "tap",
+                                   {"target": "light",
+                                    "state_epoch": getattr(deps.device, "state_epoch", 0),
+                                    "before_count": pre.before_count})
+        receipt = deps.device.execute(intent, facts.get("tap_point"))
+        deps.journal.record_receipt(intent.action_id, receipt.status.value, receipt.error_code)
+        return receipt
+    return deps.device.execute(intent, facts.get("tap_point"))
 
 
 def _stage_intent(deps: RunDeps, kind: ActionKind, reason: str) -> ActionIntent:

@@ -65,10 +65,20 @@ class Journal:
         return tuple(out)
 
     def unresolved_intents(self) -> tuple[JournalEntry, ...]:
-        """有 intent 没有 receipt 的条目（跨运行索引的存储半边；跨日/跨 release 由调用方组合）。"""
-        seen_receipts = {e.payload.get("action_id") for e in self.entries() if e.kind == "receipt"}
+        """有 intent 没有**确认回执**的条目（跨运行索引的存储半边；跨日/跨 release 由调用方组合）。
+
+        UNKNOWN_EXECUTION 回执**不算**确认——动作已发出但结果未知，intent 仍视为
+        未决（§2.2：绝不自动重发、绝不因重启清除）。只有 ACKNOWLEDGED 或 REJECTED
+        才算已解决。
+        """
+        resolved = set()
+        for e in self.entries():
+            if e.kind == "receipt":
+                status = e.payload.get("status")
+                if status != "unknown_execution":
+                    resolved.add(e.payload.get("action_id"))
         return tuple(e for e in self.entries()
-                     if e.kind == "intent" and e.payload.get("action_id") not in seen_receipts)
+                     if e.kind == "intent" and e.payload.get("action_id") not in resolved)
 
     def _iter_lines(self):
         if not self.path.exists():

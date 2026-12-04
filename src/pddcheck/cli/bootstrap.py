@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from pddcheck.domain import CoordinateSource
+from pddcheck.domain import CoordinateSource, Deadline
 from pddcheck.notify import NotificationSender
 from pddcheck.perception import (
     TargetLocateSpec,
@@ -19,6 +19,16 @@ from pddcheck.perception import (
 )
 from pddcheck.perception.facts import ScreenFacts, facts_from_text
 from pddcheck.perception.observe import XmlPolicy, xml_policy_for
+from pddcheck.recovery import (
+    ActionGateway,
+    CheckpointNamespace,
+    CheckpointStore,
+    RecoveryBudget,
+    RecoverySupervisor,
+    SupervisorConfig,
+    verdict_from_focus,
+)
+from pddcheck.recovery.errors import ForegroundLost
 from pddcheck.storage import DailyStore, EvidenceWriter, Journal
 from pddcheck.vision.engine import OcrEngine
 from pddcheck.vision.source import DeviceVisionSource
@@ -250,12 +260,91 @@ def _ev_log(evidence, line: str) -> None:
     evidence.log(f"{datetime.now().strftime('%H:%M:%S')} {line}")
 
 
+def build_recovery(device, journal, cfg: PipelineConfig, *, now_ns,
+                   checkpoint_root=None, ns=None) -> tuple[ActionGateway, RecoverySupervisor | None]:
+    """装配 V3-A 恢复层（生产真机路径）。
+
+    只在该路径（device 有 focus/pid_of 能力）启用；测试/FakeDevice 不齐能力时
+    gateway 仍可用（护栏由 focus 驱动），supervisor 为 None（无检查点/预算门禁）。
+    这样 47 案行为基线（不注入 device 能力）逐字不变。
+
+    返回 (gateway, supervisor)；supervisor 可能为 None（无法建立检查点命名空间）。
+    """
+    # 命名空间：device_id 取 serial（生产显式）；account_slot 固定单账号。
+    device_id = getattr(device, "serial", None) or getattr(device, "pkg", "pdd")
+    ns = ns or CheckpointNamespace(device_id=device_id, account_slot="pdd-main")
+    gateway = ActionGateway(
+        device, journal,
+        focus_reader=lambda: getattr(device, "focus", lambda: None)(),
+        pkg=PDD_PACKAGE, persist_business=True,
+        # 无 focus 能力（旧 FakeAdb/无焦点后端）→ 护栏整体跳过，逐字等于旧路径。
+        guard_enabled=callable(getattr(device, "focus", None)))
+
+    if journal is None or getattr(device, "pid_of", None) is None:
+        return gateway, None
+    if checkpoint_root is None:
+        import os
+        from pathlib import Path
+        checkpoint_root = Path(os.environ.get("PDDCHECK_STATE",
+                                              Path(os.environ.get("HOME", "."))
+                                              / ".local" / "share" / "pddcheck"))
+    budget = RecoveryBudget()
+    deadline = Deadline(max(1, int(now_ns()) + int(budget.total_recovery_seconds * 1e9)))
+    # config_hash：稳定的内容指纹（PipelineConfig 含 dict，不能用 hash()）。
+    import hashlib
+    config_hash = hashlib.sha256(
+        repr(cfg).encode("utf-8", "replace")).hexdigest()[:16]
+    sup = RecoverySupervisor(
+        device=device, gateway=gateway, journal=journal,
+        checkpoints=CheckpointStore(checkpoint_root),
+        ns=ns,
+        cfg=SupervisorConfig(run_id=cfg.run_id, business_date=cfg.business_date,
+                             app_id=PDD_PACKAGE, profile_hash="pdd-v1",
+                             config_hash=config_hash),
+        budget=budget, deadline=deadline, now_ns=now_ns)
+    return gateway, sup
+
+
+def _make_stage_guard(supervisor, device):
+    """StageRunner 的前台断言回调（V3-A §9.1/§9.2/§9.3）。
+
+    supervisor 存在 → 用它的 check_foreground（读焦点裁决，STOLEN 抛 ForegroundLost，
+    UNAVAILABLE 不拦——由后续 action 的护栏/读页自然限流）；否则用网关直读焦点，
+    只判「确认第三方前台」才抛（不拿读不到当被抢）。返回可调用 ()->None。
+    """
+    if supervisor is not None:
+        return lambda: supervisor.check_foreground()
+
+    def guard():
+        from pddcheck.recovery import verdict_from_focus
+        try:
+            fs = device.focus()
+        except Exception:            # noqa: BLE001 — 读失败=读不到，不判被抢
+            return
+        v = verdict_from_focus(fs, PDD_PACKAGE)
+        if v.is_stolen:
+            raise ForegroundLost(v.package or "unknown", reason="stage guard")
+
+    return guard
+
+
 def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
                   notifier: NotificationSender, journal: Journal | None,
                   cfg: PipelineConfig, now_ns, lease_factory=None,
                   evidence: EvidenceWriter | None = None) -> tuple[RunOutcome, dict]:
     screen = _ScreenFromPipeline(device, engine, cfg, evidence=evidence)
     stats: dict = {"observe_calls": 0, "stages": []}
+
+    # V3-A 恢复层：生产真机路径（device 有 focus/pid_of）启用；测试/Fake 不齐能力时
+    # supervisor=None、gateway 仍做前台护栏（FakeDevice.focus 恒回 pkg → 全放行，
+    # 47 案基线逐字不变）。checkpoint_root 复用 store 的证据根。
+    gateway, supervisor = build_recovery(
+        device, journal, cfg, now_ns=now_ns,
+        checkpoint_root=getattr(store, "evidence_root", None),
+        ns=CheckpointNamespace(
+            device_id=getattr(device, "serial", None) or getattr(device, "pkg", "pdd"),
+            account_slot="pdd-main"))
+    stats["recovery_enabled"] = supervisor is not None
 
     # 流程段（可选）：就绪 → 入口 → 福袋；失败以 StageFailure 带 rc 收手，
     # 由 run_once 映射成 4/5/7（不写标记、只 HOME 收尾）。
@@ -267,7 +356,9 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
     marker_today = store.marker_exists(cfg.business_date)
     if cfg.run_stages and (cfg.force or not marker_today):
         from pddcheck.workflow.stages import (
-            StageFailure, StagePolicy, StageRunner,
+            StageFailure,
+            StagePolicy,
+            StageRunner,
         )
         policy = StagePolicy(pkg=PDD_PACKAGE, home_activity=cfg.home_activity,
                              entry_retry=cfg.entry_retry, prove_max=cfg.prove_max,
@@ -277,7 +368,11 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
 
         def act(kind, point):
             from pddcheck.domain import (
-                ActionIntent, ActionKind, ActionReceipt, ExecutionStatus, WindowKind,
+                ActionIntent,
+                ActionKind,
+                ActionReceipt,
+                ExecutionStatus,
+                WindowKind,
             )
             mapping = {"tap": ActionKind.TAP, "back": ActionKind.BACK, "start": ActionKind.START,
                        "wake": ActionKind.WAKE, "dismiss_keyguard": ActionKind.DISMISS_KEYGUARD,
@@ -301,7 +396,19 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
                 target_key=("stage" if business else None),
                 expected_package=(PDD_PACKAGE if business else None),
                 required_window_kind=(WindowKind.APP if business else None))
-            receipt = device.execute(intent, point)
+            if business and gateway is not None:
+                # §5 统一：入口/福袋/浏览/收奖等 stage 业务动作也走网关——先记账后开枪 +
+                # 派发前前台护栏（被抢→ForegroundLost 穿透；读不到→blocked 交上层限流）。
+                # 生命周期动作（start/wake/stop/dismiss/home）仍直发（幂等/收尾，不记业务账）。
+                res = gateway.dispatch(intent, point,
+                                       detail={"target": f"stage-{kind}", "op": kind})
+                receipt = res.receipt
+                if receipt is None:               # FOCUS_UNAVAILABLE blocked：未派发
+                    t = max(1, now_ns())
+                    receipt = ActionReceipt(action_id, ExecutionStatus.REJECTED, t, t,
+                                            error_code="focus_unavailable")
+            else:
+                receipt = device.execute(intent, point)
             # 动作级日志（2026-11-18 迁移补齐）：旧 pdd.sh 每一枪都打
             # 「[STEP] subsidy 用 ocr 点 83 645」，新版原来只打入口锚点，
             # 点没点、点了哪儿全查不到（当天 rc4 复盘就卡在这儿）。
@@ -311,11 +418,11 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
             return receipt
 
         def read_page():
-            from pddcheck.workflow.stages import PageView
             # 必须保留**完整 OCR 文本**（不是只留 facts 字段）：流程段要用它定位
             # 「百亿补贴」「抽福袋」等控件文本。
             from pddcheck.domain import CoordinateSource
             from pddcheck.perception import observe_frame, parse_tsv
+            from pddcheck.workflow.stages import PageView
             src = DeviceVisionSource(
                 device, engine, pill_box=cfg.pill_box, pill_div=cfg.pill_div,
                 pill_mode=cfg.pill_mode)
@@ -344,7 +451,8 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
             return PageView(fs.focused_package, fs.focused_activity, text, frame=obs)
 
         runner = StageRunner(read_page, act, policy,
-                             focus_kind=lambda: getattr(device.focus(), "window_kind", None))
+                             focus_kind=lambda: getattr(device.focus(), "window_kind", None),
+                             guard=_make_stage_guard(supervisor, device))
 
         def entry_anchor_candidates():
             """首页「百亿补贴」入口的**锚点推算**候选点（11-13 加固）。
@@ -359,8 +467,8 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
             **认不到锚点就返回空**（绝不盲点）。
             """
             from pddcheck.domain import CoordinateSource
-            from pddcheck.perception.anchor import anchor_candidates, words_from_tsv
             from pddcheck.perception import observe_frame
+            from pddcheck.perception.anchor import anchor_candidates, words_from_tsv
             try:
                 src = DeviceVisionSource(device, engine, pill_box=cfg.pill_box,
                                          pill_div=cfg.pill_div, pill_mode=cfg.pill_mode)
@@ -393,11 +501,12 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
             """频道页「抽福袋」裁片候选（真机实测只有 pill color×2 psm7 认得出）。"""
             if cfg.bag_pill is None:
                 return ()
+            import io as _io
+
             from pddcheck.domain import CoordinateSource, ReadStatus
-            from pddcheck.perception import ocr_pass_candidates, parse_tsv
+            from pddcheck.perception import ocr_pass_candidates
             from pddcheck.perception.ocr_pass import OcrPassInput
             from pddcheck.vision.preprocess import pill_crop_box, preprocess_pill
-            import io as _io
             try:
                 from PIL import Image
                 png = device.screenshot_bytes()
@@ -470,15 +579,18 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
             stats["stage_failure"] = exc.why
             stats["stage_failure_rc"] = exc.rc
             _ev_log(evidence, f"stage FAILED rc{exc.rc}: {exc.why}")
-            # 2026-12-03：执行期出错后先查前台——被别的 app 抢走（如 CapsWriter 输入法）
-            # 就别再继续（本轮到此为止），通知改成「今天没完成、需你手动重做」。
-            # 读焦点本身失败不拦主流程（检测失败 ≠ 被抢前台）。
+            # 2026-12-03（V3-A 加固）：执行期出错后先查前台——被别的 app 抢走
+            # （如 CapsWriter 输入法）就别再继续（本轮到此为止），通知改成
+            # 「今天没完成、需你手动重做」。走规范焦点裁决（verdict_from_focus），
+            # 绝不用「resumed==pdd」覆盖已确认的第三方 focused 窗口（§2.1）。
+            # 焦点读不到（FOCUS_UNAVAILABLE）不判被抢，只记日志不拦主流程。
             try:
-                f = device.focus()
-                seen = f.focused_package or f.resumed_package
-                if seen is not None and seen != PDD_PACKAGE:
-                    stats["foreground_lost"] = seen
-                    _ev_log(evidence, f"foreground lost: {seen} (expected {PDD_PACKAGE})")
+                v = verdict_from_focus(device.focus(), PDD_PACKAGE)
+                if v.is_stolen:
+                    stats["foreground_lost"] = v.package
+                    _ev_log(evidence, f"foreground lost: {v.package} (expected {PDD_PACKAGE})")
+                elif v.is_unavailable:
+                    _ev_log(evidence, "foreground check: focus unavailable (not stolen)")
             except Exception as exc:                # noqa: BLE001 — 检测失败不改业务
                 _ev_log(evidence, f"foreground check skipped: {type(exc).__name__}")
         except KeyError as exc:                     # specs 缺键=配置错误，直接报
@@ -502,8 +614,17 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
                    execute_terminal_effects=cfg.execute_terminal_effects,
                    verify_ladder=cfg.verify_ladder,
                    close_waits_s=cfg.close_waits_s,
-                   evidence_log=(evidence.log if evidence is not None else None))
-    outcome = run_once(deps)
+                   evidence_log=(evidence.log if evidence is not None else None),
+                   gateway=gateway, supervisor=supervisor)
+    try:
+        outcome = run_once(deps)
+    except ForegroundLost as exc:
+        # §2.1 兜底：任何未在内层收敛的前台被抢，在这里转为 C10 终态（不重入、
+        # 不重启 PDD、不重跑签到）。业务动作已停止（它是 BaseException，穿透所有
+        # except Exception），这里只把终态收敛成通知。
+        stats["foreground_lost"] = exc.intruder_package
+        _ev_log(evidence, f"foreground lost (escaped): {exc.intruder_package}")
+        outcome = run_once(_replace_foreground_lost(deps, exc.intruder_package))
     _ev_log(evidence, f"run done: exit={int(outcome.exit_code)} lit={outcome.lit} "
             f"rc={outcome.rc} marker={outcome.marker_written} "
             f"delivered={outcome.delivered}")
@@ -511,3 +632,14 @@ def build_and_run(*, device, engine: OcrEngine, store: DailyStore,
         stats["evidence_errors"] = list(evidence.errors)
     stats["observe_calls"] = screen.observe_calls
     return outcome, stats
+
+
+def _replace_foreground_lost(deps, intruder: str):
+    """把 deps.foreground_lost 覆写为已确证的抢占包名，再跑一次 run_once 收尾。
+
+    第二次 run_once 会走「阶段失败 rc=7」早退路径（无业务动作），只做 C10 通知
+    与关 app 收尾——满足「前台被抢后零业务动作」。
+    """
+    from dataclasses import replace as dc_replace
+    return dc_replace(deps, stage_failure_rc=7, stage_failure_why=f"foreground_lost:{intruder}",
+                      foreground_lost=intruder)

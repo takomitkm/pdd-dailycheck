@@ -29,7 +29,9 @@ FORBIDDEN_THIRD_PARTY = {
 }
 
 # 业务层（无任何设备/视觉依赖）；适配器目录将来单独放行白名单。
-BUSINESS_PACKAGES = ("domain", "perception", "workflow", "storage", "evidence", "notify", "replay", "config")
+# recovery（V3-A）同属业务层：只依赖 domain/storage 内部件与标准库，不碰设备/视觉/cli。
+BUSINESS_PACKAGES = ("domain", "perception", "workflow", "storage", "evidence",
+                     "notify", "replay", "config", "recovery")
 
 
 def _imported_roots(tree: ast.AST) -> set[str]:

@@ -100,6 +100,47 @@ def test_stages_on_runs_ready_entry_bag_then_facts(tmp_path, monkeypatch):
     assert out.lit == 1 and out.marker_written
 
 
+def test_stage_business_actions_journaled(tmp_path, monkeypatch):
+    """V3-A §5 统一：入口/福袋/点亮等业务动作**先记账后开枪**（intent 落 Journal）。
+    生命周期动作（start/wake/stop/dismiss）不记业务账。"""
+    import pddcheck.vision.source as src_mod
+    monkeypatch.setattr(src_mod.DeviceVisionSource, "_prepare_crop",
+                        lambda self, data, source: (b"png", (1.0, 1.0, 0.0, 0.0)))
+    cfg = _cfg(tmp_path, run_stages=True, step_wait_s=0)
+    d = _deps(tmp_path, cfg)
+    build_and_run(**d)
+    entries = Journal(tmp_path / "j.jsonl").entries()
+    intents = [e for e in entries if e.kind == "intent"]
+    receipts = [e for e in entries if e.kind == "receipt"]
+    # 业务动作被记账（本场景走到入口 tap 就已 lit=1 → 至少 1 intent + 1 receipt；
+    # 若继续点亮会有更多）。
+    assert len(intents) >= 1 and len(receipts) >= 1
+    kinds = {e.payload.get("action_kind") for e in intents}
+    assert "tap" in kinds
+    # 生命周期动作不在业务账里（intent 只有 tap/swipe/back，无 start/stop/wake）。
+    assert kinds <= {"tap", "swipe", "back"}
+
+
+def test_stage_action_intent_before_receipt(tmp_path, monkeypatch):
+    """每条 intent 之后必有配对的 receipt（先记账后开枪 + 后记回执），且 seq 单调。"""
+    import pddcheck.vision.source as src_mod
+    monkeypatch.setattr(src_mod.DeviceVisionSource, "_prepare_crop",
+                        lambda self, data, source: (b"png", (1.0, 1.0, 0.0, 0.0)))
+    cfg = _cfg(tmp_path, run_stages=True, step_wait_s=0)
+    build_and_run(**_deps(tmp_path, cfg))
+    entries = Journal(tmp_path / "j.jsonl").entries()
+    seqs = [e.seq for e in entries]
+    assert seqs == sorted(seqs)                     # seq 单调（落盘顺序）
+    # 每个 intent 的 action_id 必须在其 receipt 之前出现（先记账后开枪）。
+    seen_intent: set[str] = set()
+    for e in entries:
+        aid = e.payload.get("action_id")
+        if e.kind == "intent":
+            seen_intent.add(aid)
+        elif e.kind == "receipt":
+            assert aid in seen_intent               # 回执前一定先记过 intent
+
+
 def test_stage_failure_maps_to_rc_and_no_marker(tmp_path, monkeypatch):
     """入口进不去 → rc4，不写标记。"""
     import pddcheck.vision.source as src_mod

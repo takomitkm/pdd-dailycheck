@@ -9,7 +9,8 @@
 ```text
 cli/bootstrap
   ├── config -> domain
-  ├── workflow -> domain / ports
+  ├── workflow -> domain / ports / recovery.errors（仅终止信号 + 可选注入的 gateway/supervisor）
+  ├── recovery -> domain / storage / recovery.*（V3-A 恢复层，业务层的一部分）
   ├── perception -> domain / vision port
   ├── device -> domain / device port
   ├── storage -> domain / state port
@@ -20,6 +21,11 @@ cli/bootstrap
 
 - domain 只依赖标准库。它不 import adbutils、uiautomator2、RapidOCR、Pillow、HTTP、文件系统业务适配器。
 - workflow 依赖 Protocol，不依赖具体设备/OCR/存储类；只有 cli/bootstrap 创建真实适配器。
+- **recovery（V3-A）同属业务层**：只依赖 domain/storage 内部件与标准库，绝不 import
+  device/vision/cli/第三方设备库（纳入 test_boundaries 扫描）。它是「唯一 ActionExecutor
+  做动作校验、唯一 DeviceBroker 发设备变更」这一条的落地——ActionGateway 是唯一安全
+  动作派发通道（先记账后开枪 + 前台护栏）。recovery 不实现业务状态机，只在故障时决定
+  「能否恢复/恢复几次/从哪续/何时终止」；业务决策唯一来源仍是 workflow。
 - perception 是共享判定入口；线上、精确回放、重识别都调用它，禁止复制一份 replay_find。
 - 适配器不得自行从环境读取参数，不互相 import 对方实现。所有配置在启动时规范化后注入。
 - 没有任何视觉引擎拥有点击权限；它只产出候选。唯一 ActionExecutor 做动作校验，唯一 DeviceBroker 发设备变更。

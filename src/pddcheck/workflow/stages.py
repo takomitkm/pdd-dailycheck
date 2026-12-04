@@ -78,13 +78,32 @@ class StagePolicy:
 
 
 class StageRunner:
-    def __init__(self, read_page, act, policy: StagePolicy, focus_kind=None) -> None:
+    def __init__(self, read_page, act, policy: StagePolicy, focus_kind=None,
+                 guard=None) -> None:
         self._read = read_page
         self._act = act
         self.policy = policy
         # focus_kind：可选供给器 ()->WindowKind|str，只读焦点窗口类（不打 OCR）。
         # 用来实现旧脚本 rc3「手机锁屏就别瞎点」（2026-11-19 迁移补齐）。
         self._focus_kind = focus_kind
+        # V3-A guard：可选前台断言回调 ()->None，命中第三方前台时抛 ForegroundLost
+        # （BaseException，穿透本类所有 except）。None=不接（47 案基线逐字不变）。
+        # 在每个读页与每个变更动作前调用——满足 §9「立即停止，而非等重试耗尽」。
+        self._guard = guard
+
+    def _assert_foreground(self) -> None:
+        if self._guard is not None:
+            self._guard()
+
+    def _read_guarded(self):
+        self._assert_foreground()
+        return self._read()
+
+    def _act_guarded(self, kind, point):
+        # 业务动作（tap/swipe/back）派发前确认前台（生命周期动作不拦，见 bootstrap）。
+        if kind in ("tap", "swipe", "back"):
+            self._assert_foreground()
+        return self._act(kind, point)
 
     # ---- 弹窗：清掉挡页面的推广弹窗（用户 11-08 现场指引） ---------------
     def dismiss_popup(self, popup_spec: TargetLocateSpec | None = None,
@@ -102,14 +121,14 @@ class StageRunner:
         """
         closed = 0
         for _ in range(max_rounds):
-            v = self._read()
+            v = self._read_guarded()
             if v.focus_package != self.policy.pkg:
                 break
             # 1) 有关闭词：优先点关闭词（无真帧时 _locate 返回 None，不点假框）
             point = self._locate(v, "popup",
                                  {"popup": popup_spec} if popup_spec is not None else {})
             if point is not None:
-                self._act("tap", point)
+                self._act_guarded("tap", point)
                 self.policy.wait_step()
                 closed += 1
                 continue
@@ -119,7 +138,7 @@ class StageRunner:
                     classify_page(text) is not PageKind.ACTIVITY:
                 # 惯例关闭位：弹窗右上角外缘（点空间 720×1280 的 (614, 385) 一带，
                 # 真机多枚弹窗的 × 都落在这一带；非精确标定，命中不了就算了）
-                self._act("tap", (614, 385))
+                self._act_guarded("tap", (614, 385))
                 self.policy.wait_step()
                 closed += 1
                 continue
@@ -194,7 +213,7 @@ class StageRunner:
     def scroll_to_top(self, swipes: int = 3) -> None:
         """滑回页面顶部（旧脚本 TOP_RETRY_KEY 的做法）。坐标按 720×1280 点空间的默认比例。"""
         for _ in range(swipes):
-            self._act("swipe", (360, 300, 360, 1000))
+            self._act_guarded("swipe", (360, 300, 360, 1000))
         self.policy.wait_step()
 
     def enter_subsidy(self, spec: TargetLocateSpec, *, scroll_to_top=None,
@@ -213,7 +232,7 @@ class StageRunner:
         """
         attempts = self.policy.entry_retry + 1
         for attempt in range(attempts):
-            v = self._read()
+            v = self._read_guarded()
             if _entered_channel(v, self.policy):
                 return                                     # 已在补贴频道
             # **文字定位时禁用坐标兜底**（11-13）：否则 locate_all 会直接给一个
@@ -228,13 +247,13 @@ class StageRunner:
             anchors = list(anchor_points()) if anchor_points is not None else []
             anchors = [c for c in anchors if c]
             if text_point is not None:
-                self._act("tap", text_point)
+                self._act_guarded("tap", text_point)
                 self.policy.wait_step()                   # 等页面跳转（真机实测必需）
-                v2 = self._read()
+                v2 = self._read_guarded()
                 if _entered_channel(v2, self.policy):
                     return
                 # 点错了 → 退掉，让下一轮在干净页面重来（pdd.sh 同款：点错就 BACK）
-                self._act("back", None)
+                self._act_guarded("back", None)
                 self.policy._sleep(1.0)
                 tapped = True
             elif anchors:
@@ -242,31 +261,31 @@ class StageRunner:
                 # 推算百亿补贴图标位置。每个候选靠落地校验裁决；点错立即 BACK
                 # 退掉再试下一个（pdd.sh 的精神：点错就退，不拿盲点冒充成功）。
                 for cand in anchors:
-                    self._act("tap", (cand[0], cand[1]))
+                    self._act_guarded("tap", (cand[0], cand[1]))
                     self.policy.wait_step()
-                    v2 = self._read()
+                    v2 = self._read_guarded()
                     if _in_subsidy_channel(v2.ocr_text):
                         return
-                    self._act("back", None)               # 点错了 → 退回首页再试下一个
+                    self._act_guarded("back", None)        # 点错了 → 退回首页再试下一个
                     self.policy._sleep(1.0)
                 tapped = True
             elif spec.coord is not None and self.policy.allow_coord_fallback:
                 # 认不到字、又没有锚点 → 退标定坐标点一次（旧脚本同款：入口是图片，
                 # 字未必认得到）。护栏：AdbDevice 会校验前台是 pdd，否则拒绝动作。
                 pt = (int(spec.coord[0] * 720), int(spec.coord[1] * 1280))
-                self._act("tap", pt)
+                self._act_guarded("tap", pt)
                 self.policy.wait_step()                   # 等跳转（真机实测：不等等于没点）
-                v2 = self._read()
+                v2 = self._read_guarded()
                 if _entered_channel(v2, self.policy):
                     return
-                self._act("back", None)                   # 点错了 → 退掉再试
+                self._act_guarded("back", None)            # 点错了 → 退掉再试
                 self.policy._sleep(1.0)
                 tapped = True
             if attempt < attempts - 1:
                 if scroll_to_top is not None and attempt == 0 and not tapped:
                     scroll_to_top(swipes)               # 滑到顶再认一轮
                 elif not tapped:
-                    self._act("back", None)                # 退掉遮罩/错页再试
+                    self._act_guarded("back", None)         # 退掉遮罩/错页再试
         raise StageFailure(4, "入口连着点还是没进补贴活动页")
 
     def _locate(self, v: PageView, key: str,
@@ -303,7 +322,7 @@ class StageRunner:
         max_reads = max(1, self.policy.seek_retry) + max(0, self.policy.prove_max - 1)
         proofs = 0
         for _ in range(max_reads):
-            v = self._read()
+            v = self._read_guarded()
             # 已在点亮活动页（生产 11-08 补签踩到：手机停在活动页、当天福袋已抽）
             # → open_bag 的目标已达成，直接通过（点亮段在当前页续跑）。
             if classify_page(v.ocr_text) is PageKind.ACTIVITY:
@@ -328,9 +347,9 @@ class StageRunner:
             if point is None:
                 self.policy._sleep(self.policy.seek_interval_s)
                 continue
-            self._act("tap", point)
+            self._act_guarded("tap", point)
             self.policy.wait_step()
-            v2 = self._read()
+            v2 = self._read_guarded()
             f = facts_from_text(v2.ocr_text)
             # 判据是**页面文字**（旧脚本口径）：进度行 / 待兑换 / 已点亮 任一即证明。
             # 不要求 activity 变化——活动页与频道页常常是同一个 NewPageActivity。
@@ -355,7 +374,7 @@ def _in_subsidy_channel(text: str) -> bool:
     return any(m in text for m in _CHANNEL_MARKERS)
 
 
-def _entered_channel(v: "PageView", policy: "StagePolicy") -> bool:
+def _entered_channel(v: PageView, policy: StagePolicy) -> bool:
     """点完入口之后：这一发到底有没有进对页。
 
     判据两层（老脚本是第二层，11-10 起加了第一层）：

@@ -10,9 +10,9 @@
 
 from __future__ import annotations
 
+import time
 from collections import deque
 from dataclasses import dataclass
-import time
 
 from pddcheck.domain import (
     ActionIntent,
@@ -43,6 +43,7 @@ class FakeDevice:
         self._seen_ids: set[str] = set()
         self._failures: deque[_Failure] = deque()
         self._focus_kind = WindowKind.APP
+        self._focused_package: str | None = None    # None=使用 pkg（未被抢）
 
     # ---- 注入 -------------------------------------------------------
     def inject_failure(self, kind: str) -> None:
@@ -58,8 +59,23 @@ class FakeDevice:
         if activity:
             self.activity = activity
 
+    def set_foreground(self, package: str | None) -> None:
+        """V3-A：模拟前台包（None=恢复默认 pkg）。用于「前台被抢」护栏测试。"""
+        self._focused_package = package
+
+    def pid_of(self) -> int | None:
+        """V3-A：进程号（默认 None=进程不在）。供恢复层 pid 判据使用。"""
+        return getattr(self, "_pid", None)
+
+    def set_pid(self, pid: int | None) -> None:
+        self._pid = pid
+
     # ---- 观测 -------------------------------------------------------
     def focus(self) -> FocusState:
+        if self._focused_package is not None and self._focused_package != self.pkg:
+            return FocusState(window_kind=WindowKind.FOREIGN, sampled_ns=self._now(),
+                              focused_package=self._focused_package,
+                              focused_activity=self.activity)
         return FocusState(window_kind=self._focus_kind, sampled_ns=self._now(),
                           focused_package=self.pkg,
                           focused_activity=self.activity)
