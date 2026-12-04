@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from pddcheck.domain import BoxPrecision, Candidate, CoordinateSource
+from pddcheck.domain import Candidate, CoordinateSource
 from pddcheck.perception.geometry_map import emit_point
 from pddcheck.perception.lcs import longest_common_span
 from pddcheck.perception.normalize import normalize

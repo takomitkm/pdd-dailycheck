@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import pytest
 
 from pddcheck.domain import ReadStatus
-from pddcheck.vision import TesseractConfig, TsvResult, run_tesseract_tsv, tesseract_version
+from pddcheck.vision import TesseractConfig, run_tesseract_tsv, tesseract_version
 
 
 class FakeCompleted:

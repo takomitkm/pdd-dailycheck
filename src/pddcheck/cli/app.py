@@ -12,7 +12,7 @@ from pathlib import Path
 
 from pddcheck.config import ConfigError, load_profile
 from pddcheck.cli.exits import ExitCode
-from pddcheck.device.capabilities import Capability, offline_capabilities
+from pddcheck.device.capabilities import offline_capabilities
 from pddcheck.replay import ReplayStatus, exact_replay, load_run, render_report, trace_replay
 
 # bag 裁片标定（ADR-003；用户 11-07 批准的频道页真机实测值，t18a-calibration-findings §2）。
@@ -85,7 +85,6 @@ def _cmd_run(args) -> CliResult:
     from pddcheck.device.adb import AdbDevice, AdbError
     from pddcheck.exits import ExitCode
     from pddcheck.notify import NotificationSender, read_endpoint_file
-    from pddcheck.perception import TargetLocateSpec
     from pddcheck.storage import DailyStore, EvidenceWriter, Journal, LockBusy, acquire_run_lease
     from pddcheck.vision.engine import TesseractEngine
     import os

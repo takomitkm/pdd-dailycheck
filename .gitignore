@@ -41,3 +41,7 @@ reports/
 pytest-of-*/
 tmp*.toml
 .venv-rapid/
+
+# wheel 构建产物与一次性工具脚本目录（12-05 CI 引入时补）
+dist/
+.tmp-v3a/

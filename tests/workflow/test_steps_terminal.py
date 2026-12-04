@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 from pddcheck.workflow import (
-    CheckBeforeKind,
     ClosePolicy,
     StepAction,
     back_on_page_decision,
-    check_done_before_decision,
     entry_guard_decision,
     proof_ok_decision,
     recovery_coord_decision,

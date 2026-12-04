@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
 
 from pddcheck.cli.app import _build_parser, _cmd_run
 

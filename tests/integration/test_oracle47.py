@@ -14,25 +14,20 @@ from pathlib import Path
 
 import pytest
 
-from pddcheck.config import ConfigError, load_profile
 from pddcheck.device.adb import AdbDevice
 from pddcheck.exits import ExitCode
 from pddcheck.perception import (
-    OcrPassInput,
     ParsedFrame,
     TargetLocateSpec,
     locate_candidates,
-    ocr_pass_candidates,
 )
-from pddcheck.domain import CoordinateSource, LocateStatus
+from pddcheck.domain import LocateStatus
 from pddcheck.workflow import (
     StepAction,
     entry_guard_decision,
     proof_ok_decision,
     recovery_coord_decision,
 )
-from pddcheck.workflow.check_before import CheckBeforeKind, check_done_before_decision
-from pddcheck.workflow.terminal import notify_title, terminal_plan
 from tests.support.flowh import after, after_popup, run_case
 
 HOME = ("com.xunmeng.pinduoduo.ui.activity.MainFrameActivity",

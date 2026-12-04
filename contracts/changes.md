@@ -148,3 +148,43 @@ D01–D08 见 [acceptance.md §4](../docs/refactor-v2/acceptance.md)。本文件
   foreground_lost、test_notify 的 foreground_lost_overrides）**全部继续通过**。
   全量回归与 C10 原测试均通过。
 
+### C12 2026-12-05 — GitHub Actions CI（三门禁）+ 静态基线清零 + 一处潜伏 NameError
+- 动机：仓库此前无任何 CI（无 `.github/`，actions 启用但 0 次 run）。按
+  `running-tests-and-reflecting` 的分层模型补 push/PR 门禁。
+- 新增 `.github/workflows/tests.yml` 三个 job：
+  - **quick**（ubuntu/py3.11，核心套件 recovery/workflow/integration/contracts/storage/
+    device/notify/cli，<5 分钟）——单独成 job 让慢档挂了不掩盖核心回归的分账；
+  - **full**（ubuntu+windows × py3.11+py3.13 矩阵，`fail-fast: false`，全量 589 项）——
+    生产 102=py3.13，3.11 是 requires-python 下限；失败时上传 pytest 原始输出为
+    artifact（固定现场）；`defaults.run.shell: bash`（windows 默认 pwsh 会炸 forensics
+    步骤的 `mkdir -p`/`[ -d ]`）；
+  - **static**（ruff + mypy）。
+  - `paths-ignore` 只跳 `*.md`/LICENSE（gitignore 语义无斜杠即匹配任意层级）——
+    **不整目录忽略 docs/**：`audit_claims` 的 c_baseline/c_callcount 读被跟踪的
+    `docs/refactor-v2/t16-*.json` 数据文件，整目录忽略会把数据改动静默跳掉（丢点）。
+- 静态门禁口径（据实定，不假装干净）：
+  - **ruff gate = `--select F,E9`**（运行即炸类），基线 12-05 **清零**。全默认规则集
+    （E4/E7 风格 247 条）是历史欠账，首门禁前逐条清会淹掉真信号，故只守 F,E9 不回潮。
+  - 清基线时抓出**一个真 bug**：`domain/vision.py` 用了 `require_opt_str` 却没导入
+    （F821）——`TextToken.__post_init__` 一旦被调用即 NameError；585 项测试全绿却从没
+    构造过 TextToken（src/tests 双向 grep 均为零），**这正是「宣传的功能没有断言它的
+    测试」的缺席形状，靠静态门禁而非测试抓到**。已补导入。
+  - 顺带清 5 处死代码（bootstrap 旧 page_text、config/__init__ 重复导 LegacyConfError、
+    legacy_conf 未用的 walrus、batch 未用 t0、flow 未用 sleep）——纯删死变量/死导入，
+    行为逐字不变（清理后全量 585 passed/0 failed 坐实）。
+  - **mypy strict = advisory（`continue-on-error`）**：全仓 247 错、连 recovery 新代码
+    也有 60（多为无类型注入参数 duck，strict 需大量 `# type: ignore` 或重构），直接
+    gate 必挂；只报不拦，留作趋势。收紧路径＝逐模块清零后再转 gate。
+- 测试有效性（Iron Law：见过红）：顺手把 `test_scenarios_never_real_sleep` 从
+  「5 秒墙钟阈值」改成「计数 `time.sleep` 调用=0」——旧断言在机器负载高时假红
+  （本机并行双套 pytest 实测 6.8s>5s 压爆，单独跑 1.87s 绿），墙钟时长不是
+  「无真 sleep」这条性质的合法 oracle。新断言已做红绿对拍：注入一次 `time.sleep`
+  →断言红（`基线场景表触发了真 sleep`）→ 还原→绿。
+- 依赖边界核实（决定 CI 不装什么）：device/vision 测试全走注入 runner
+  （Scripted/FakeEngine），**不依赖真 adb/tesseract/Pillow**（Pillow 用例自身
+  `pytest.skip`）→ runner 只装 pytest，无需 apt 装 OCR 栈。
+- 待办（首推后）：新 workflow 需先落默认分支登记；fork/仓库 Actions 若报 disabled，
+  网页点一次「I understand…」再触发。首推后回读 run 结果，任何一格红按阶段④定性
+  （环境 vs 代码）再动。
+
+

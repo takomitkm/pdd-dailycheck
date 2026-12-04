@@ -128,11 +128,19 @@ def test_marker_write_failure_is_73_but_keeps_business_rc(tmp_path):
     assert any("business_rc=" in n for n in out.notes)
 
 
-def test_scenarios_never_real_sleep(tmp_path):
-    """整表跑完远小于真实 sleep 的量级——证明没有真 sleep（FakeClock）。
-    阈值 5s：9 个场景含文件写入，机器负载高时也可能到 1-2s；重点是「不是分钟级 sleep」。"""
-    import time
-    t0 = time.monotonic()
+def test_scenarios_never_real_sleep(tmp_path, monkeypatch):
+    """基线场景表不得触发任何真 sleep（FakeClock/注入口径成立的确定性防线）。
+
+    旧版用 5 秒墙钟阈值判「没有真 sleep」——机器负载高时会假红（12-05 本机并行
+    跑两套 pytest 就被压爆：实测 6.8s>5s；单独跑 1.87s 绿）。墙钟时长不是这条
+    性质的 oracle。现改为**直接计数 time.sleep 调用**：把 sleep 换成记录器
+    （立即返回，测试永远不会被真 sleep 拖住），断言零调用——将来谁把真 sleep
+    漏进基线路径，得到的是与负载无关的确定性断言红。
+    """
+    import time as time_mod
+
+    calls: list[float] = []
+    monkeypatch.setattr(time_mod, "sleep", lambda s: calls.append(s))
     for case in CASES:
         _run(tmp_path / case["name"], case)
-    assert time.monotonic() - t0 < 5.0
+    assert calls == [], f"基线场景表触发了真 sleep: {calls}"

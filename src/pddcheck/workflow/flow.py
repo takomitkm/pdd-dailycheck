@@ -581,7 +581,8 @@ def _browse_after_light(deps: RunDeps, notes: list) -> bool:
     返回是否滑满时长。
     """
     from pddcheck.domain.errors import InvalidDomain
-    sleep = getattr(deps, "browse_sleep", None) or time.sleep
+    # （旧版这里取 browse_sleep；循环按 monotonic 掐表、滑间刻意不留空档——11-08 口径，
+    #   sleep 从未被用，ruff F841 清死变量。）
     tw = int(getattr(deps.device, "tap_width", 0) or 720)
     th = int(getattr(deps.device, "tap_height", 0) or 1280)
     if tw <= 0 or th <= 0:

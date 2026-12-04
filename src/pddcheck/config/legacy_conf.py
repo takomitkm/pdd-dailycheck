@@ -91,7 +91,7 @@ def _value_gate(key: str, v: str, line_no: int) -> None:
         _int_in(v, line_no, key, 0, 255)
     elif key == "PILL_SCALES":
         _int_list(v, line_no, key, lo=1, hi=8)
-    elif m := _MODE_KEY_RE.match(key):
+    elif _MODE_KEY_RE.match(key):
         if v not in ("inv", "color"):
             raise _fail(line_no, f"{key}={v}", "只认 inv（反色+硬阈值）或 color（原色）")
 

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from pddcheck.vision.cache import LruCache, VisionCache, content_hash, recipe_key
+from pddcheck.vision.cache import LruCache, VisionCache, recipe_key
 
 ROOT = Path(__file__).resolve().parents[2]
 

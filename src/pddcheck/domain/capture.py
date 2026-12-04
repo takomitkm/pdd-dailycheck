@@ -16,7 +16,6 @@ from pddcheck.domain.validate import (
     require_enum,
     require_int,
     require_no_duplicates,
-    require_opt_str,
     require_sha256,
     require_str,
 )

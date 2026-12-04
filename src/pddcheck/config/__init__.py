@@ -17,7 +17,7 @@ from pddcheck.config.profile import (
 )
 from pddcheck.config.legacy_conf import (
     LegacyConf,
-    LegacyConfError,
+    # LegacyConfError 单一来源=errors.py（上面已导，同对象）；不重复导（ruff F811）
     load_optional_legacy_conf,
     parse_legacy_conf,
 )

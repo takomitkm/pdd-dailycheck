@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
 
 from pddcheck.cli.bootstrap import PipelineConfig, build_and_run
 from pddcheck.device import FakeDevice

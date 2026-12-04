@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from pddcheck.domain.errors import InvalidDomain
 from pddcheck.domain.jsonio import serializable, strict_fields
 from pddcheck.domain.validate import require_int
 

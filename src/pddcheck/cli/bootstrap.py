@@ -177,9 +177,8 @@ class _ScreenFromPipeline:
         light = results.get("light")
         tap_point = light.winning.tap_point if light and light.winning else None
         self._tap_point = tap_point
-        # 浏览页判定（生产 11-08 晚）：整页文本含「滑动浏览」+「即可点亮」→ 已在浏览任务页
-        page_text = " ".join(str(v) for v in
-                             (facts.done_text, facts.exchange_text, facts.pend_text)) or ""
+        # 浏览页判定（生产 11-08 晚）：看**整页 OCR 原文**（facts 字段不含任务条文案）；
+        # 旧版这里还拼了一段 facts 文本（page_text），改用 _last_raw_text 后已成死代码，删除。
         all_text = getattr(self, "_last_raw_text", "")
         browse_page = ("滑动浏览" in all_text and "即可点亮" in all_text)
         if self._evidence is not None:

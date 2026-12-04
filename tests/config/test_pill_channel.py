@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from pddcheck.config.errors import ConfigError
-from pddcheck.config.profile import DEFAULTS, load_profile
+from pddcheck.config.profile import load_profile
 
 V1 = Path(__file__).resolve().parents[2] / "profiles" / "pdd" / "v1" / "profile.toml"
 

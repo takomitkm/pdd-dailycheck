@@ -16,20 +16,15 @@ import pddcheck.perception.locate as locate_mod
 import pddcheck.workflow.steps as steps_mod
 import pddcheck.workflow.terminal as terminal_mod
 import pddcheck.workflow.verify as verify_mod
-from pddcheck.config import load_profile
 from pddcheck.device.adb import AdbDevice
 from pddcheck.domain import (
-    BoxPrecision,
-    Candidate,
-    CoordinateSource,
     FocusState,
     LocateStatus,
     WindowKind,
 )
-from pddcheck.notify import DeliveryStatus, NotificationSender
-from pddcheck.perception import ParsedFrame, TargetLocateSpec, locate_candidates
-from pddcheck.workflow import StepAction, entry_guard_decision, verify_light_decision
-from pddcheck.workflow.terminal import notify_title
+from pddcheck.notify import DeliveryStatus
+from pddcheck.perception import ParsedFrame, TargetLocateSpec
+from pddcheck.workflow import StepAction
 from pddcheck.workflow.verify import ProofKind, VerifyObservation, VerifyStage
 
 HOME = ("com.xunmeng.pinduoduo.ui.activity.MainFrameActivity",

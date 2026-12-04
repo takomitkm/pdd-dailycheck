@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 
 from pddcheck.cli.app import main
 from pddcheck.domain import ExecutionStatus, ReadStatus

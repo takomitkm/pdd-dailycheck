@@ -17,7 +17,6 @@ import argparse
 import hashlib
 import json
 import sys
-import time
 from pathlib import Path
 
 from pddcheck.domain import ReadStatus
@@ -75,7 +74,6 @@ def main(argv: list[str] | None = None) -> int:
             rows.append({"frame": rel, "status": "missing"})
             continue
         for psm in a.psm:
-            t0 = time.monotonic()
             res = run_tesseract_tsv(png, psm, cfg, engine_version=version)
             artifact = None
             if res.status is ReadStatus.OK:

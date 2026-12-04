@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 
 from pddcheck.replay import (
-    ReplayMode,
     ReplayStatus,
     diff_runs,
     exact_replay,

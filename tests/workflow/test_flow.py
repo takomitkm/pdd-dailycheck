@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 
 from pddcheck.cli.exits import ExitCode
 from pddcheck.device import FakeDevice
