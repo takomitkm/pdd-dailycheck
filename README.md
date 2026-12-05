@@ -1,5 +1,8 @@
 # pdd-dailycheck
 
+[![tests](https://github.com/takomitkm/pdd-dailycheck/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/takomitkm/pdd-dailycheck/actions/workflows/tests.yml)
+[![ruff F,E9](https://img.shields.io/badge/ruff-F%2CE9%20gate-000000?logo=ruff&logoColor=D7FF6F)](.github/workflows/tests.yml)
+
 每天 10:00 用无线 adb（Android Debug Bridge，走 TCP 而非 USB）在真机上跑一遍拼多多的
 百亿补贴日常任务，跑完往手机推一条通知。交付物是一个 bash 文件，另有一份可选的调参配置
 （两处 OCR 调用共用，见下），不装框架、不起服务进程。
